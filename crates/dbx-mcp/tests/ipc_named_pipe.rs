@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dbx_core::{models::connection::ConnectionConfig, storage::Storage};
-use dbx_mcp::{serve_named_pipe_with_shutdown, LocalBackend};
+use dbx_mcp::{serve_named_pipe_with_shutdown, DbxBackend, LocalBackend};
 use rmcp::{model::CallToolRequestParams, ServiceExt};
 use serde_json::json;
 use tempfile::tempdir;
@@ -49,7 +49,8 @@ async fn named_pipe_serves_concurrent_mcp_clients_and_shuts_down_cleanly() {
     storage.save_connections(&[connection]).await.expect("save connection");
     drop(storage);
 
-    let backend = Arc::new(LocalBackend::open(&db_path).await.expect("open local backend"));
+    let backend: Arc<dyn DbxBackend> =
+        Arc::new(LocalBackend::open(&db_path).await.expect("open local backend"));
     let pipe_name = format!(r"\\.\pipe\dbx-mcp-test-{}", Uuid::new_v4().simple());
     let shutdown = CancellationToken::new();
 
@@ -68,13 +69,13 @@ async fn named_pipe_serves_concurrent_mcp_clients_and_shuts_down_cleanly() {
     );
 
     let (tools_a, tools_b) = tokio::join!(
-        client_a.peer().list_all_tools(),
-        client_b.peer().list_all_tools()
+        client_a.peer().list_tools(None),
+        client_b.peer().list_tools(None)
     );
     let tools_a = tools_a.expect("list tools on client A");
     let tools_b = tools_b.expect("list tools on client B");
-    assert!(tools_a.iter().any(|tool| tool.name == "dbx_list_connections"));
-    assert!(tools_b.iter().any(|tool| tool.name == "dbx_list_connections"));
+    assert!(tools_a.tools.iter().any(|tool| tool.name.as_ref() == "dbx_list_connections"));
+    assert!(tools_b.tools.iter().any(|tool| tool.name.as_ref() == "dbx_list_connections"));
 
     let (res_a, res_b) = tokio::join!(
         client_a.peer().call_tool(CallToolRequestParams::new("dbx_list_connections")),

@@ -90,7 +90,7 @@ mod windows_impl {
         let pending_salesforce_writes = PendingSalesforceWrites::new(SALESFORCE_WRITE_CONFIRM_TTL);
         let scope = McpScope::from_env();
         let plugin_tools_mode = PluginToolsMode::from_env();
-        let mut current = first_instance;
+        let mut current = Some(first_instance);
         let mut client_tasks = JoinSet::new();
 
         eprintln!("DBX MCP Named Pipe listening on {pipe_name}");
@@ -100,18 +100,18 @@ mod windows_impl {
 
             tokio::select! {
                 _ = shutdown.cancelled() => break Ok(()),
-                connect_result = current.connect() => {
+                connect_result = current.as_mut().expect("listening pipe instance").connect() => {
                     if let Err(error) = connect_result {
                         break Err(error);
                     }
                 }
             }
 
-            let connected_pipe = current;
-            current = match create_next_named_pipe(&pipe_name) {
+            let connected_pipe = current.take().expect("connected pipe instance");
+            current = Some(match create_next_named_pipe(&pipe_name) {
                 Ok(next) => next,
                 Err(error) => break Err(error),
-            };
+            });
 
             let client_backend = backend.clone();
             let client_scope = scope.clone();
