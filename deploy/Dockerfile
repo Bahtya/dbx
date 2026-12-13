@@ -57,6 +57,7 @@ COPY crates/dbx-drivers/Cargo.toml crates/dbx-drivers/
 COPY crates/dbx-sqlite-worker/Cargo.toml crates/dbx-sqlite-worker/
 COPY crates/dbx-web/Cargo.toml crates/dbx-web/
 COPY crates/dbx-mcp/Cargo.toml crates/dbx-mcp/
+COPY crates/dbx-mcp-ipc-client/Cargo.toml crates/dbx-mcp-ipc-client/
 COPY crates/dbx-cli/Cargo.toml crates/dbx-cli/
 COPY crates/dbx-tauri-consul/Cargo.toml crates/dbx-tauri-consul/
 COPY crates/dbx-tauri-schema/Cargo.toml crates/dbx-tauri-schema/
@@ -74,6 +75,7 @@ RUN for crate in dbx-platform dbx-types dbx-sql dbx-sql-core dbx-sql-data dbx-sq
 RUN mkdir -p crates/dbx-core/src && echo '' > crates/dbx-core/src/lib.rs \
     && mkdir -p crates/dbx-web/src && echo 'fn main() {}' > crates/dbx-web/src/main.rs \
     && mkdir -p crates/dbx-mcp/src && echo '' > crates/dbx-mcp/src/lib.rs && echo 'fn main() {}' > crates/dbx-mcp/src/main.rs \
+    && mkdir -p crates/dbx-mcp-ipc-client/src && echo '' > crates/dbx-mcp-ipc-client/src/lib.rs && echo 'fn main() {}' > crates/dbx-mcp-ipc-client/src/main.rs \
     && mkdir -p crates/dbx-cli/src && echo 'fn main() {}' > crates/dbx-cli/src/main.rs \
     && mkdir -p src-tauri/src && echo 'fn main() {}' > src-tauri/src/main.rs && echo 'pub fn run() {}' > src-tauri/src/lib.rs
 
