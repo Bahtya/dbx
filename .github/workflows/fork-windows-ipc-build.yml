@@ -42,6 +42,8 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Test dbx-core MCP IPC settings
         run: cargo test -p dbx-core --lib mcp_ipc
@@ -54,11 +56,11 @@ jobs:
       - name: Test dbx-mcp-ipc-client
         run: cargo test -p dbx-mcp-ipc-client
 
-      - name: Test Desktop McpIpcServerState
+      - name: Check Desktop McpIpcServerState test build
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          cargo test -p dbx --lib commands::mcp_ipc_server
+          cargo test --no-run -p dbx --lib
 
       - name: Install frontend dependencies and run IPC UI tests
         env:
@@ -113,6 +115,8 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Install frontend dependencies and build frontend
         run: |

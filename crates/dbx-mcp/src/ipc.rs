@@ -38,11 +38,10 @@ pub fn normalize_windows_pipe_name(raw: &str) -> Result<String, String> {
     if suffix == "." || suffix == ".." || suffix.contains("..") {
         return Err("MCP IPC pipe name cannot contain relative path segments".to_string());
     }
-    if suffix.chars().any(|ch| {
-        ch.is_control()
-            || ch.is_whitespace()
-            || matches!(ch, '\\' | '/' | '*' | '?' | '"' | '<' | '>' | '|')
-    }) {
+    if suffix
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '\\' | '/' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
         return Err(
             "MCP IPC pipe name contains invalid characters (whitespace, slashes, quotes, or wildcards are not allowed)"
                 .to_string(),
@@ -151,9 +150,7 @@ mod windows_impl {
 
         drop(current);
 
-        let drain_tasks = async {
-            while client_tasks.join_next().await.is_some() {}
-        };
+        let drain_tasks = async { while client_tasks.join_next().await.is_some() {} };
         if tokio::time::timeout(std::time::Duration::from_secs(2), drain_tasks).await.is_err() {
             client_tasks.abort_all();
             while client_tasks.join_next().await.is_some() {}
@@ -196,10 +193,7 @@ pub async fn serve_named_pipe_with_shutdown(
     _pipe_name: String,
     _shutdown: CancellationToken,
 ) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "MCP IPC Named Pipe server is only supported on Windows",
-    ))
+    Err(io::Error::new(io::ErrorKind::Unsupported, "MCP IPC Named Pipe server is only supported on Windows"))
 }
 
 #[cfg(test)]

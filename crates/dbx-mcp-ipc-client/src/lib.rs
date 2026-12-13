@@ -111,9 +111,7 @@ where
             }
             "--connect-timeout-ms" => {
                 let value = iter.next().ok_or_else(|| "missing value for --connect-timeout-ms".to_string())?;
-                let ms = value
-                    .parse::<u64>()
-                    .map_err(|_| format!("invalid --connect-timeout-ms value: {value}"))?;
+                let ms = value.parse::<u64>().map_err(|_| format!("invalid --connect-timeout-ms value: {value}"))?;
                 config.connect_timeout = Duration::from_millis(ms);
             }
             _ => {
@@ -122,9 +120,8 @@ where
                 } else if let Some(value) = arg.strip_prefix("--data-dir=") {
                     config.data_dir_override = Some(PathBuf::from(value));
                 } else if let Some(value) = arg.strip_prefix("--connect-timeout-ms=") {
-                    let ms = value
-                        .parse::<u64>()
-                        .map_err(|_| format!("invalid --connect-timeout-ms value: {value}"))?;
+                    let ms =
+                        value.parse::<u64>().map_err(|_| format!("invalid --connect-timeout-ms value: {value}"))?;
                     config.connect_timeout = Duration::from_millis(ms);
                 } else {
                     return Err(format!("unknown argument: {arg}\n\n{}", usage_text()));
@@ -173,11 +170,10 @@ pub fn normalize_pipe_name(raw: &str) -> Result<String, String> {
     if suffix == "." || suffix == ".." || suffix.contains("..") {
         return Err("MCP IPC pipe name cannot contain relative path segments".to_string());
     }
-    if suffix.chars().any(|ch| {
-        ch.is_control()
-            || ch.is_whitespace()
-            || matches!(ch, '\\' | '/' | '*' | '?' | '"' | '<' | '>' | '|')
-    }) {
+    if suffix
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '\\' | '/' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
         return Err(
             "MCP IPC pipe name contains invalid characters (whitespace, slashes, quotes, or wildcards are not allowed)"
                 .to_string(),
@@ -321,10 +317,8 @@ async fn read_json_response_for_id<R: AsyncRead + Unpin>(
     let mut line = String::new();
     loop {
         line.clear();
-        let bytes = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|error| format!("failed to read MCP response: {error}"))?;
+        let bytes =
+            reader.read_line(&mut line).await.map_err(|error| format!("failed to read MCP response: {error}"))?;
         if bytes == 0 {
             return Err("DBX MCP IPC server closed the connection before responding".to_string());
         }
@@ -467,14 +461,8 @@ mod tests {
             resolve_pipe_name(Some("cli-pipe"), Some("env-pipe"), Some(dir.path())).unwrap(),
             r"\\.\pipe\cli-pipe"
         );
-        assert_eq!(
-            resolve_pipe_name(None, Some("env-pipe"), Some(dir.path())).unwrap(),
-            r"\\.\pipe\env-pipe"
-        );
-        assert_eq!(
-            resolve_pipe_name(None, None, Some(dir.path())).unwrap(),
-            r"\\.\pipe\from-discovery-file"
-        );
+        assert_eq!(resolve_pipe_name(None, Some("env-pipe"), Some(dir.path())).unwrap(), r"\\.\pipe\env-pipe");
+        assert_eq!(resolve_pipe_name(None, None, Some(dir.path())).unwrap(), r"\\.\pipe\from-discovery-file");
 
         let empty_dir = tempfile::tempdir_in(&base).unwrap();
         assert_eq!(resolve_pipe_name(None, None, Some(empty_dir.path())).unwrap(), DEFAULT_PIPE_NAME);
@@ -486,9 +474,8 @@ mod tests {
         let (client_out_writer, mut client_out_reader) = tokio::io::duplex(4096);
         let (transport_client, transport_server) = tokio::io::duplex(4096);
 
-        let bridge_task = tokio::spawn(async move {
-            bridge_streams(client_in_reader, client_out_writer, transport_client).await
-        });
+        let bridge_task =
+            tokio::spawn(async move { bridge_streams(client_in_reader, client_out_writer, transport_client).await });
 
         let server_task = tokio::spawn(async move {
             let (read_half, mut write_half) = tokio::io::split(transport_server);
@@ -589,11 +576,8 @@ mod tests {
         use tokio::net::windows::named_pipe::ServerOptions;
 
         let pipe_name = format!(r"\\.\pipe\dbx-mcp-client-test-{}", uuid::Uuid::new_v4().simple());
-        let server = ServerOptions::new()
-            .first_pipe_instance(true)
-            .reject_remote_clients(true)
-            .create(&pipe_name)
-            .unwrap();
+        let server =
+            ServerOptions::new().first_pipe_instance(true).reject_remote_clients(true).create(&pipe_name).unwrap();
 
         let server_task = tokio::spawn(async move {
             server.connect().await.unwrap();

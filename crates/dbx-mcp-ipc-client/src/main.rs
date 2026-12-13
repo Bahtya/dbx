@@ -28,11 +28,8 @@ async fn run() -> Result<(), String> {
     }
 
     let env_pipe = env::var("DBX_MCP_IPC_PIPE").ok();
-    let pipe_name = resolve_pipe_name(
-        config.pipe_override.as_deref(),
-        env_pipe.as_deref(),
-        config.data_dir_override.as_deref(),
-    )?;
+    let pipe_name =
+        resolve_pipe_name(config.pipe_override.as_deref(), env_pipe.as_deref(), config.data_dir_override.as_deref())?;
 
     let pipe = connect_named_pipe(&pipe_name, config.connect_timeout).await?;
 

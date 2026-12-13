@@ -49,29 +49,24 @@ async fn named_pipe_serves_concurrent_mcp_clients_and_shuts_down_cleanly() {
     storage.save_connections(&[connection]).await.expect("save connection");
     drop(storage);
 
-    let backend: Arc<dyn DbxBackend> =
-        Arc::new(LocalBackend::open(&db_path).await.expect("open local backend"));
+    let backend: Arc<dyn DbxBackend> = Arc::new(LocalBackend::open(&db_path).await.expect("open local backend"));
     let pipe_name = format!(r"\\.\pipe\dbx-mcp-test-{}", Uuid::new_v4().simple());
     let shutdown = CancellationToken::new();
 
     let server_pipe = pipe_name.clone();
     let server_shutdown = shutdown.clone();
-    let server_task = tokio::spawn(async move {
-        serve_named_pipe_with_shutdown(backend, server_pipe, server_shutdown).await
-    });
+    let server_task =
+        tokio::spawn(async move { serve_named_pipe_with_shutdown(backend, server_pipe, server_shutdown).await });
 
     let pipe_a = open_pipe_client_with_retry(&pipe_name).await;
     let pipe_b = open_pipe_client_with_retry(&pipe_name).await;
 
-    let (client_a, client_b) = tokio::join!(
-        async { ().serve(pipe_a).await.expect("initialize first pipe client") },
-        async { ().serve(pipe_b).await.expect("initialize second pipe client") }
-    );
+    let (client_a, client_b) =
+        tokio::join!(async { ().serve(pipe_a).await.expect("initialize first pipe client") }, async {
+            ().serve(pipe_b).await.expect("initialize second pipe client")
+        });
 
-    let (tools_a, tools_b) = tokio::join!(
-        client_a.peer().list_tools(None),
-        client_b.peer().list_tools(None)
-    );
+    let (tools_a, tools_b) = tokio::join!(client_a.peer().list_tools(None), client_b.peer().list_tools(None));
     let tools_a = tools_a.expect("list tools on client A");
     let tools_b = tools_b.expect("list tools on client B");
     assert!(tools_a.tools.iter().any(|tool| tool.name.as_ref() == "dbx_list_connections"));
