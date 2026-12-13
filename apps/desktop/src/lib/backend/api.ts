@@ -980,6 +980,9 @@ export const loadMcpHttpServerSettings = forward("loadMcpHttpServerSettings");
 export const saveMcpHttpServerSettings = forward("saveMcpHttpServerSettings");
 export const mcpHttpServerStatus = forward("mcpHttpServerStatus");
 export const rotateMcpHttpServerToken = forward("rotateMcpHttpServerToken");
+export const loadMcpIpcServerSettings = forward("loadMcpIpcServerSettings");
+export const saveMcpIpcServerSettings = forward("saveMcpIpcServerSettings");
+export const mcpIpcServerStatus = forward("mcpIpcServerStatus");
 export const loadWebMcpHttpStatus = forward("loadWebMcpHttpStatus");
 export const saveWebMcpHttpSettings = forward("saveWebMcpHttpSettings");
 export const rotateWebMcpToken = forward("rotateWebMcpToken");
@@ -1062,6 +1065,8 @@ export type {
   McpServerStatus,
   McpHttpServerSettings,
   McpHttpServerStatus,
+  McpIpcServerSettings,
+  McpIpcServerStatus,
   WebMcpHttpStatus,
   WebMcpHttpSettings,
   WebCapabilities,

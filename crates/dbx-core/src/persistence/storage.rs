@@ -65,6 +65,7 @@ const APP_STATE_TRANSFER_TASK_LIBRARY_KEY: &str = "transfer_task_library";
 const APP_APPEARANCE_SETTINGS_KEY: &str = "app_appearance";
 const MCP_GLOBAL_POLICY_KEY: &str = "mcp_global_policy";
 const MCP_HTTP_SERVER_SETTINGS_KEY: &str = "mcp_http_server_settings";
+const MCP_IPC_SERVER_SETTINGS_KEY: &str = "mcp_ipc_server_settings";
 const WEB_MCP_SETTINGS_KEY: &str = "web_mcp_settings";
 const MAX_RETRIES_KEY: &str = "max_retries";
 const HISTORY_RETENTION_LIMIT_KEY: &str = "history_retention_limit";
@@ -705,6 +706,27 @@ fn default_mcp_http_port() -> u16 {
 
 fn default_mcp_http_path() -> String {
     "/mcp".to_string()
+}
+
+pub const DEFAULT_MCP_IPC_PIPE_NAME: &str = r"\\.\pipe\dbx-mcp";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpIpcServerSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_mcp_ipc_pipe_name")]
+    pub pipe_name: String,
+}
+
+impl Default for McpIpcServerSettings {
+    fn default() -> Self {
+        Self { enabled: false, pipe_name: default_mcp_ipc_pipe_name() }
+    }
+}
+
+fn default_mcp_ipc_pipe_name() -> String {
+    DEFAULT_MCP_IPC_PIPE_NAME.to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -5327,6 +5349,22 @@ impl Storage {
         let mut app_settings = self.load_app_settings_json().await?;
         let value = serde_json::to_value(settings).map_err(|error| error.to_string())?;
         app_settings.insert(MCP_HTTP_SERVER_SETTINGS_KEY.to_string(), value);
+        self.save_app_settings_json(&app_settings).await
+    }
+
+    pub async fn load_mcp_ipc_server_settings(&self) -> Result<McpIpcServerSettings, String> {
+        let settings = self.load_app_settings_json().await?;
+        match settings.get(MCP_IPC_SERVER_SETTINGS_KEY) {
+            Some(value) => serde_json::from_value(value.clone())
+                .map_err(|error| format!("invalid MCP IPC server settings: {error}")),
+            None => Ok(McpIpcServerSettings::default()),
+        }
+    }
+
+    pub async fn save_mcp_ipc_server_settings(&self, settings: &McpIpcServerSettings) -> Result<(), String> {
+        let mut app_settings = self.load_app_settings_json().await?;
+        let value = serde_json::to_value(settings).map_err(|error| error.to_string())?;
+        app_settings.insert(MCP_IPC_SERVER_SETTINGS_KEY.to_string(), value);
         self.save_app_settings_json(&app_settings).await
     }
 
@@ -15393,5 +15431,21 @@ mod tests {
         assert_eq!(detail.transfer.unwrap().selected_object_count, Some(0));
         assert!(reopened.delete_task_run(&run.run_id).await.unwrap());
         assert!(reopened.get_task_run_detail(&run.run_id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_ipc_server_settings_default_and_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = crate::persistence::test_storage::open(&directory.path().join("storage.db")).await.unwrap();
+
+        let defaults = storage.load_mcp_ipc_server_settings().await.unwrap();
+        assert!(!defaults.enabled);
+        assert_eq!(defaults.pipe_name, super::DEFAULT_MCP_IPC_PIPE_NAME);
+
+        let updated = super::McpIpcServerSettings { enabled: true, pipe_name: r"\\.\pipe\dbx-mcp-custom".to_string() };
+        storage.save_mcp_ipc_server_settings(&updated).await.unwrap();
+
+        let reloaded = storage.load_mcp_ipc_server_settings().await.unwrap();
+        assert_eq!(reloaded, updated);
     }
 }

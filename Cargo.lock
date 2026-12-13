@@ -2598,6 +2598,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbx-mcp-ipc-client"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "dbx-platform"
 version = "0.1.0"
 dependencies = [

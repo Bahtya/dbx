@@ -1,0 +1,20 @@
+[package]
+name = "dbx-mcp-ipc-client"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Lightweight Windows Named Pipe IPC client proxy for DBX MCP Server"
+
+[[bin]]
+name = "dbx-mcp-ipc-client"
+path = "src/main.rs"
+
+[dependencies]
+dirs = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }

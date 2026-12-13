@@ -2399,6 +2399,18 @@ export async function rotateMcpHttpServerToken(): Promise<import("@/lib/backend/
   throw new Error("The MCP HTTP server is available only in DBX Desktop");
 }
 
+export async function loadMcpIpcServerSettings(): Promise<import("@/lib/backend/tauri").McpIpcServerSettings> {
+  return { enabled: false, pipeName: "\\\\.\\pipe\\dbx-mcp" };
+}
+
+export async function saveMcpIpcServerSettings(_settings: import("@/lib/backend/tauri").McpIpcServerSettings): Promise<import("@/lib/backend/tauri").McpIpcServerStatus> {
+  throw new Error("The MCP IPC server is available only in DBX Desktop");
+}
+
+export async function mcpIpcServerStatus(): Promise<import("@/lib/backend/tauri").McpIpcServerStatus> {
+  return { supported: false, enabled: false, running: false, pipeName: null, clientCommand: null, dataDir: "", lastError: null, recentLogs: [] };
+}
+
 export async function loadWebMcpHttpStatus(): Promise<import("@/lib/backend/tauri").WebMcpHttpStatus> {
   return get("/api/app-settings/mcp-http-status");
 }

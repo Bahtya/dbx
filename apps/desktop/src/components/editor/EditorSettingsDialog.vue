@@ -314,6 +314,7 @@ import SettingsTransferPanel from "@/components/settings/SettingsTransferPanel.v
 import McpResourceScopePicker from "@/components/settings/McpResourceScopePicker.vue";
 import McpDatabaseScopePicker from "@/components/settings/McpDatabaseScopePicker.vue";
 import McpAuthorizationStepper from "@/components/settings/McpAuthorizationStepper.vue";
+import McpIpcServerSection from "@/components/settings/McpIpcServerSection.vue";
 import ScheduledDatabaseBackupSettings from "@/components/backup/ScheduledDatabaseBackupSettings.vue";
 import SqlFormatterSettingsPanel from "./SqlFormatterSettingsPanel.vue";
 import { APP_CUSTOM_UI_COLOR_DEFS, APP_THEME_PALETTES, type AppCornerStyle, type AppCustomUiColors, type AppThemeAppearance, type AppThemeMode, type AppThemePalette } from "@/lib/app/appTheme";
@@ -3864,7 +3865,7 @@ async function exportDebugLogs() {
 // ---------- MCP Server ----------
 type McpConfigTab = "claude" | "cursor" | "codebuddy" | "zcode" | "trae" | "vscode" | "windsurf" | "codex" | "deepseek-harness" | "opencode" | "pi" | "cherry-studio" | "qoder" | "workbuddy";
 type McpCopyKind = "install" | "uninstall" | "http-endpoint" | "http-token" | "http-config" | `${McpConfigTab}-config`;
-type McpTransportTab = "stdio" | "http";
+type McpTransportTab = "stdio" | "http" | "ipc";
 type McpManagementTab = "access" | "permissions";
 
 const mcpStatus = ref<McpServerStatus | null>(null);
@@ -11348,6 +11349,7 @@ LIMIT 100;</pre>
                       <TabsList variant="line" class="h-8 w-fit justify-start gap-1 border-b border-border/60 bg-transparent p-0">
                         <TabsTrigger value="stdio" class="flex-none px-3">{{ t("settings.mcpTransportLocalStdio") }}</TabsTrigger>
                         <TabsTrigger value="http" class="flex-none px-3">{{ t("settings.mcpTransportHttpService") }}</TabsTrigger>
+                        <TabsTrigger v-if="!isWeb" value="ipc" class="flex-none px-3">{{ t("settings.mcpTransportIpcService") }}</TabsTrigger>
                       </TabsList>
                       <TabsContent value="http" class="m-0 space-y-4">
                         <div v-if="isWeb" class="space-y-4">
@@ -11559,6 +11561,10 @@ LIMIT 100;</pre>
                             </details>
                           </section>
                         </div>
+                      </TabsContent>
+
+                      <TabsContent v-if="!isWeb" value="ipc" class="m-0 space-y-4">
+                        <McpIpcServerSection />
                       </TabsContent>
 
                       <TabsContent value="stdio" class="m-0 space-y-4">

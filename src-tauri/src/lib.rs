@@ -1891,6 +1891,14 @@ pub fn run() {
                 mcp_gate.wait().await;
                 commands::mcp_http_server::start_if_enabled(mcp_http_state, mcp_http_server).await;
             });
+            let mcp_ipc_server = Arc::new(commands::mcp_ipc_server::McpIpcServerState::new(data_dir.clone()));
+            app.manage(mcp_ipc_server.clone());
+            let mcp_ipc_state = state.clone();
+            let mcp_ipc_gate = migration_gate.clone();
+            tauri::async_runtime::spawn(async move {
+                mcp_ipc_gate.wait().await;
+                commands::mcp_ipc_server::start_if_enabled(mcp_ipc_state, mcp_ipc_server).await;
+            });
             app.manage(commands::redis_pubsub_server::start_pubsub_server(state.clone()));
             app.manage(commands::saved_sql::SavedSqlStorageState { data_dir: data_dir.clone() });
             app.manage(commands::external_sql::ExternalSqlOpenState::default());
@@ -2086,6 +2094,9 @@ pub fn run() {
             commands::mcp_http_server::save_mcp_http_server_settings,
             commands::mcp_http_server::mcp_http_server_status,
             commands::mcp_http_server::rotate_mcp_http_server_token,
+            commands::mcp_ipc_server::load_mcp_ipc_server_settings,
+            commands::mcp_ipc_server::save_mcp_ipc_server_settings,
+            commands::mcp_ipc_server::mcp_ipc_server_status,
             commands::app_settings::load_editor_settings,
             commands::app_settings::save_editor_settings,
             commands::app_settings::load_global_search_settings,

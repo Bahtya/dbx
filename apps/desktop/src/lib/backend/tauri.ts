@@ -906,6 +906,22 @@ export interface McpHttpServerStatus {
   recentLogs: string[];
 }
 
+export interface McpIpcServerSettings {
+  enabled: boolean;
+  pipeName: string;
+}
+
+export interface McpIpcServerStatus {
+  supported: boolean;
+  enabled: boolean;
+  running: boolean;
+  pipeName: string | null;
+  clientCommand: string | null;
+  dataDir: string;
+  lastError: string | null;
+  recentLogs: string[];
+}
+
 export interface WebMcpHttpStatus {
   enabled: boolean;
   endpointPath: string;
@@ -941,6 +957,18 @@ export async function mcpHttpServerStatus(): Promise<McpHttpServerStatus> {
 
 export async function rotateMcpHttpServerToken(): Promise<McpHttpServerStatus> {
   return invoke("rotate_mcp_http_server_token");
+}
+
+export async function loadMcpIpcServerSettings(): Promise<McpIpcServerSettings> {
+  return invoke("load_mcp_ipc_server_settings");
+}
+
+export async function saveMcpIpcServerSettings(settings: McpIpcServerSettings): Promise<McpIpcServerStatus> {
+  return invoke("save_mcp_ipc_server_settings", { settings });
+}
+
+export async function mcpIpcServerStatus(): Promise<McpIpcServerStatus> {
+  return invoke("mcp_ipc_server_status");
 }
 
 export async function loadWebMcpHttpStatus(): Promise<WebMcpHttpStatus> {

@@ -1,0 +1,139 @@
+name: Windows IPC Test & Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*-ipc*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      build_desktop:
+        description: "Also build DBX Desktop Windows binary"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  ipc-test-and-client:
+    if: github.repository != 't8y2/dbx'
+    runs-on: windows-2022
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test dbx-core MCP IPC settings
+        run: cargo test -p dbx-core --lib mcp_ipc
+
+      - name: Test dbx-mcp Named Pipe transport
+        run: |
+          cargo test -p dbx-mcp --lib ipc
+          cargo test -p dbx-mcp --test ipc_named_pipe
+
+      - name: Test dbx-mcp-ipc-client
+        run: cargo test -p dbx-mcp-ipc-client
+
+      - name: Test Desktop McpIpcServerState
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          cargo test -p dbx --lib commands::mcp_ipc_server
+
+      - name: Install frontend dependencies and run IPC UI tests
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
+        run: |
+          pnpm --filter dbx... install --frozen-lockfile
+          pnpm --filter dbx exec vitest run src/components/settings/__tests__/McpIpcServerSection.spec.ts src/i18n/__tests__/localePlaceholderParity.spec.ts
+          pnpm exec vue-tsc --noEmit --project apps/desktop/tsconfig.json
+
+      - name: Build release dbx-mcp-ipc-client.exe
+        run: cargo build --release --locked -p dbx-mcp-ipc-client
+
+      - name: Smoke test dbx-mcp-ipc-client.exe
+        shell: pwsh
+        run: |
+          .\target\release\dbx-mcp-ipc-client.exe --version
+          .\target\release\dbx-mcp-ipc-client.exe --help
+          $proc = Start-Process -FilePath ".\target\release\dbx-mcp-ipc-client.exe" -ArgumentList "--check --pipe dbx-mcp-ci-missing" -NoNewWindow -Wait -PassThru
+          if ($proc.ExitCode -eq 0) { throw "Expected non-zero exit when DBX Desktop IPC server is not running" }
+
+      - name: Upload dbx-mcp-ipc-client.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbx-mcp-ipc-client-windows-x64
+          path: target/release/dbx-mcp-ipc-client.exe
+          if-no-files-found: error
+
+  build-desktop-windows:
+    if: github.repository != 't8y2/dbx' && (inputs.build_desktop == true || startsWith(github.ref, 'refs/tags/v'))
+    needs: ipc-test-and-client
+    runs-on: windows-2022
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "8"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install frontend dependencies and build frontend
+        run: |
+          pnpm --filter dbx... install --frozen-lockfile
+          pnpm build
+
+      - name: Build DBX Desktop and IPC Client (Windows x64)
+        run: |
+          cargo build --release --locked --package dbx --features custom-protocol
+          cargo build --release --locked --package dbx-mcp-ipc-client
+
+      - name: Package artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-ipc | Out-Null
+          Copy-Item target/release/dbx.exe dist-ipc/
+          Copy-Item target/release/dbx-mcp-ipc-client.exe dist-ipc/
+
+      - name: Upload DBX Desktop + IPC client artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dbx-desktop-and-ipc-client-windows-x64
+          path: dist-ipc/*
+          if-no-files-found: error

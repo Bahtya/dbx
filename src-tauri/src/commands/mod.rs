@@ -32,6 +32,7 @@ pub mod local_backup;
 pub mod mcp;
 pub mod mcp_bridge;
 pub mod mcp_http_server;
+pub mod mcp_ipc_server;
 pub mod mongo_cmd;
 pub mod mongodb_dump;
 pub mod mongodb_import_export;

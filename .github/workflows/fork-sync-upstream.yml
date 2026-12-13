@@ -1,0 +1,125 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    # Run daily at 02:00 UTC (10:00 UTC+8)
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: "Upstream git repository URL"
+        required: true
+        default: "https://github.com/t8y2/dbx.git"
+        type: string
+      upstream_branch:
+        description: "Upstream branch to sync from"
+        required: true
+        default: "main"
+        type: string
+      target_branch:
+        description: "Fork target branch to update"
+        required: true
+        default: "main"
+        type: string
+      mode:
+        description: "Sync strategy: open a PR (recommended) or direct-merge"
+        required: true
+        default: "pr"
+        type: choice
+        options:
+          - pr
+          - direct-merge
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  sync-upstream:
+    if: github.repository != 't8y2/dbx'
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_REPO: ${{ inputs.upstream_repo || 'https://github.com/t8y2/dbx.git' }}
+      UPSTREAM_BRANCH: ${{ inputs.upstream_branch || 'main' }}
+      TARGET_BRANCH: ${{ inputs.target_branch || 'main' }}
+      SYNC_MODE: ${{ inputs.mode || 'pr' }}
+    steps:
+      - name: Checkout fork repository
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.target_branch || 'main' }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fetch upstream and check for new commits
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "$UPSTREAM_REPO"
+          git fetch upstream "$UPSTREAM_BRANCH" --no-tags
+
+          AHEAD_COUNT=$(git rev-list --count "HEAD..upstream/${UPSTREAM_BRANCH}")
+          echo "ahead_count=${AHEAD_COUNT}" >> "$GITHUB_OUTPUT"
+          echo "Upstream is ${AHEAD_COUNT} commit(s) ahead of ${TARGET_BRANCH}."
+
+      - name: Merge upstream or report conflicts
+        if: steps.check.outputs.ahead_count != '0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          SYNC_BRANCH="sync/upstream-${UPSTREAM_BRANCH}"
+
+          if [ "$SYNC_MODE" = "direct-merge" ]; then
+            WORK_BRANCH="$TARGET_BRANCH"
+          else
+            git checkout -B "$SYNC_BRANCH"
+            WORK_BRANCH="$SYNC_BRANCH"
+          fi
+
+          if git merge --no-edit "upstream/${UPSTREAM_BRANCH}"; then
+            if [ "$SYNC_MODE" = "direct-merge" ]; then
+              git push origin "HEAD:${TARGET_BRANCH}"
+              echo "Directly merged upstream/${UPSTREAM_BRANCH} into ${TARGET_BRANCH}."
+            else
+              git push --force-with-lease origin "HEAD:${SYNC_BRANCH}"
+              EXISTING_PR=$(gh pr list --base "$TARGET_BRANCH" --head "$SYNC_BRANCH" --state open --json number --jq '.[0].number // empty')
+              COMMIT_SUMMARY=$(git log --oneline -n 20 "origin/${TARGET_BRANCH}..HEAD")
+              PR_BODY=$(printf 'Automated upstream sync from `%s` (`%s`).\n\n### Included upstream commits (up to 20)\n```\n%s\n```' \
+                "$UPSTREAM_REPO" "$UPSTREAM_BRANCH" "$COMMIT_SUMMARY")
+              if [ -n "$EXISTING_PR" ]; then
+                gh pr edit "$EXISTING_PR" --title "chore(sync): merge upstream/${UPSTREAM_BRANCH} into ${TARGET_BRANCH}" --body "$PR_BODY"
+                echo "Updated existing PR #${EXISTING_PR}."
+              else
+                gh pr create \
+                  --base "$TARGET_BRANCH" \
+                  --head "$SYNC_BRANCH" \
+                  --title "chore(sync): merge upstream/${UPSTREAM_BRANCH} into ${TARGET_BRANCH}" \
+                  --body "$PR_BODY"
+              fi
+            fi
+          else
+            CONFLICTS=$(git diff --name-only --diff-filter=U || true)
+            git merge --abort || true
+
+            ISSUE_TITLE="Upstream sync conflict: upstream/${UPSTREAM_BRANCH} -> ${TARGET_BRANCH}"
+            ISSUE_BODY=$(printf 'Automated merge from `%s` (`%s`) into `%s` hit merge conflicts.\n\n### Conflicting files\n```\n%s\n```\n\n### How to resolve locally\n```bash\ngit fetch origin\ngit remote add upstream %s 2>/dev/null || true\ngit fetch upstream %s\ngit checkout %s\ngit merge upstream/%s\n# Resolve conflicts, then:\ngit push origin %s\n```' \
+              "$UPSTREAM_REPO" "$UPSTREAM_BRANCH" "$TARGET_BRANCH" "$CONFLICTS" \
+              "$UPSTREAM_REPO" "$UPSTREAM_BRANCH" "$TARGET_BRANCH" "$UPSTREAM_BRANCH" "$TARGET_BRANCH")
+
+            gh label create "upstream-sync-conflict" --color "d93f0b" --description "Upstream merge conflict requires manual resolution" 2>/dev/null || true
+            EXISTING_ISSUE=$(gh issue list --label "upstream-sync-conflict" --state open --json number --jq '.[0].number // empty')
+            if [ -n "$EXISTING_ISSUE" ]; then
+              gh issue comment "$EXISTING_ISSUE" --body "$ISSUE_BODY"
+            else
+              gh issue create --title "$ISSUE_TITLE" --label "upstream-sync-conflict" --body "$ISSUE_BODY"
+            fi
+            echo "Merge conflict detected; opened/updated notification issue."
+            exit 1
+          fi
