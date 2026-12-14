@@ -180,13 +180,14 @@ mod windows_impl {
                     client_pending_writes,
                 );
                 let transport = with_legacy_discovery_fallback(connected_pipe);
+                let session_shutdown = client_shutdown.clone();
                 tokio::select! {
                     _ = client_shutdown.cancelled() => {}
                     result = async move {
                         match server.serve(transport).await {
                             Ok(running) => {
                                 let peer = running.peer().clone();
-                                let notify_shutdown = client_shutdown.clone();
+                                let notify_shutdown = session_shutdown.clone();
                                 let notify_task = tokio::spawn(async move {
                                     loop {
                                         tokio::select! {

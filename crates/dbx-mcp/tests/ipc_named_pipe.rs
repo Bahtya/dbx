@@ -39,7 +39,7 @@ impl ClientHandler for RecordingClientHandler {
     ) -> impl std::future::Future<Output = ()> + Send + '_ {
         async move {
             self.tool_changes.fetch_add(1, Ordering::SeqCst);
-            self.tool_notified.notify_waiters();
+            self.tool_notified.notify_one();
         }
     }
 
