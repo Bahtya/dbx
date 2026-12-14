@@ -880,20 +880,27 @@ fn default_mcp_http_path() -> String {
 }
 
 pub const DEFAULT_MCP_IPC_PIPE_NAME: &str = r"\\.\pipe\dbx-mcp";
+pub const DEFAULT_MCP_IPC_NODE_NAME: &str = "default";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpIpcServerSettings {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default = "default_mcp_ipc_node_name")]
+    pub node_name: String,
     #[serde(default = "default_mcp_ipc_pipe_name")]
     pub pipe_name: String,
 }
 
 impl Default for McpIpcServerSettings {
     fn default() -> Self {
-        Self { enabled: false, pipe_name: default_mcp_ipc_pipe_name() }
+        Self { enabled: false, node_name: default_mcp_ipc_node_name(), pipe_name: default_mcp_ipc_pipe_name() }
     }
+}
+
+fn default_mcp_ipc_node_name() -> String {
+    DEFAULT_MCP_IPC_NODE_NAME.to_string()
 }
 
 fn default_mcp_ipc_pipe_name() -> String {
@@ -18286,9 +18293,14 @@ mod tests {
 
         let defaults = storage.load_mcp_ipc_server_settings().await.unwrap();
         assert!(!defaults.enabled);
+        assert_eq!(defaults.node_name, super::DEFAULT_MCP_IPC_NODE_NAME);
         assert_eq!(defaults.pipe_name, super::DEFAULT_MCP_IPC_PIPE_NAME);
 
-        let updated = super::McpIpcServerSettings { enabled: true, pipe_name: r"\\.\pipe\dbx-mcp-custom".to_string() };
+        let updated = super::McpIpcServerSettings {
+            enabled: true,
+            node_name: "prod-db".to_string(),
+            pipe_name: r"\\.\pipe\dbx-mcp-custom".to_string(),
+        };
         storage.save_mcp_ipc_server_settings(&updated).await.unwrap();
 
         let reloaded = storage.load_mcp_ipc_server_settings().await.unwrap();

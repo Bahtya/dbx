@@ -53,30 +53,52 @@ afterEach(() => {
 });
 
 describe("McpIpcServerSection", () => {
-  it("loads settings, enables Named Pipe IPC, validates pipe name, and renders client config", async () => {
+  it("loads settings, enables Named Pipe IPC, updates nodeName & derived pipe, and renders router config", async () => {
     mockLoadMcpIpcServerSettings.mockResolvedValue({
       enabled: false,
+      nodeName: "default",
       pipeName: "\\\\.\\pipe\\dbx-mcp",
     });
     mockMcpIpcServerStatus.mockResolvedValue({
       supported: true,
       enabled: false,
       running: false,
+      nodeName: null,
       pipeName: null,
+      pid: 1001,
       clientCommand: "C:\\Program Files\\DBX\\dbx-mcp-ipc-client.exe",
       dataDir: "C:\\Users\\test\\AppData\\Roaming\\com.dbx.app",
       lastError: null,
       recentLogs: [],
+      activeNodes: [],
     });
     mockSaveMcpIpcServerSettings.mockResolvedValue({
       supported: true,
       enabled: true,
       running: true,
-      pipeName: "\\\\.\\pipe\\dbx-custom",
+      nodeName: "prod-ssh",
+      pipeName: "\\\\.\\pipe\\dbx-mcp-prod-ssh",
+      pid: 1001,
       clientCommand: "C:\\Program Files\\DBX\\dbx-mcp-ipc-client.exe",
       dataDir: "C:\\Users\\test\\AppData\\Roaming\\com.dbx.app",
       lastError: null,
-      recentLogs: ["MCP IPC service started on \\\\.\\pipe\\dbx-custom"],
+      recentLogs: ["MCP IPC node 'prod-ssh' started on \\\\.\\pipe\\dbx-mcp-prod-ssh"],
+      activeNodes: [
+        {
+          nodeName: "prod-ssh",
+          pipeName: "\\\\.\\pipe\\dbx-mcp-prod-ssh",
+          pid: 1001,
+          dataDir: "C:\\Users\\test\\AppData\\Roaming\\com.dbx.app",
+          startedAt: "2026-12-14T00:00:00Z",
+        },
+        {
+          nodeName: "dev",
+          pipeName: "\\\\.\\pipe\\dbx-mcp-dev",
+          pid: 1002,
+          dataDir: "C:\\Users\\test\\AppData\\Roaming\\com.dbx.app",
+          startedAt: "2026-12-14T00:01:00Z",
+        },
+      ],
     });
 
     const root = mountSection();
@@ -89,18 +111,21 @@ describe("McpIpcServerSection", () => {
     toggle!.click();
     await nextTick();
 
+    const nodeInput = root.querySelector("#mcp-ipc-node-name") as HTMLInputElement | null;
     const pipeInput = root.querySelector("#mcp-ipc-pipe-name") as HTMLInputElement | null;
+    expect(nodeInput).not.toBeNull();
     expect(pipeInput).not.toBeNull();
 
-    pipeInput!.value = "bad pipe*";
-    pipeInput!.dispatchEvent(new Event("input"));
+    nodeInput!.value = "bad node/";
+    nodeInput!.dispatchEvent(new Event("input"));
     await nextTick();
-    expect(root.textContent).toContain("settings.mcpIpcValidationPipeInvalid");
+    expect(root.textContent).toContain("settings.mcpIpcValidationNodeInvalid");
 
-    pipeInput!.value = "dbx-custom";
-    pipeInput!.dispatchEvent(new Event("input"));
+    nodeInput!.value = "prod-ssh";
+    nodeInput!.dispatchEvent(new Event("input"));
     await nextTick();
-    expect(root.textContent).not.toContain("settings.mcpIpcValidationPipeInvalid");
+    expect(root.textContent).not.toContain("settings.mcpIpcValidationNodeInvalid");
+    expect(pipeInput!.value).toBe("\\\\.\\pipe\\dbx-mcp-prod-ssh");
 
     const applyButton = Array.from(root.querySelectorAll("button")).find((el) => el.textContent?.includes("settings.mcpIpcApply"));
     expect(applyButton).toBeTruthy();
@@ -109,28 +134,34 @@ describe("McpIpcServerSection", () => {
 
     expect(mockSaveMcpIpcServerSettings).toHaveBeenCalledWith({
       enabled: true,
-      pipeName: "\\\\.\\pipe\\dbx-custom",
+      nodeName: "prod-ssh",
+      pipeName: "\\\\.\\pipe\\dbx-mcp-prod-ssh",
     });
     expect(root.textContent).toContain("settings.mcpIpcStatusLabelRunning");
+    expect(root.textContent).toContain("prod-ssh");
+    expect(root.textContent).toContain("dev");
+    expect(root.textContent).toContain("settings.mcpIpcCurrentInstanceBadge");
     expect(root.textContent).toContain('"command": "C:\\\\Program Files\\\\DBX\\\\dbx-mcp-ipc-client.exe"');
-    expect(root.textContent).toContain('"--pipe"');
-    expect(root.textContent).toContain('"\\\\\\\\.\\\\pipe\\\\dbx-custom"');
   });
 
   it("shows Windows-only notice when platform is unsupported", async () => {
     mockLoadMcpIpcServerSettings.mockResolvedValue({
       enabled: false,
+      nodeName: "default",
       pipeName: "\\\\.\\pipe\\dbx-mcp",
     });
     mockMcpIpcServerStatus.mockResolvedValue({
       supported: false,
       enabled: false,
       running: false,
+      nodeName: null,
       pipeName: null,
+      pid: 1001,
       clientCommand: null,
       dataDir: "/tmp/dbx",
       lastError: null,
       recentLogs: [],
+      activeNodes: [],
     });
 
     const root = mountSection();

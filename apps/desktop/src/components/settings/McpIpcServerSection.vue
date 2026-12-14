@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { useI18n } from "vue-i18n";
 import { CheckCircle2, Copy, Loader2 } from "@lucide/vue";
 import { Badge } from "@/components/ui/badge";
@@ -10,6 +10,7 @@ import { Switch } from "@/components/ui/switch";
 import { translateBackendError } from "@/i18n/backend-errors";
 import { loadMcpIpcServerSettings, mcpIpcServerStatus, saveMcpIpcServerSettings, type McpIpcServerSettings, type McpIpcServerStatus } from "@/lib/backend/api";
 
+const DEFAULT_NODE_NAME = "default";
 const DEFAULT_PIPE_NAME = "\\\\.\\pipe\\dbx-mcp";
 const WINDOWS_PIPE_PREFIX = "\\\\.\\pipe\\";
 
@@ -17,6 +18,7 @@ const { t } = useI18n();
 
 const settings = ref<McpIpcServerSettings>({
   enabled: false,
+  nodeName: DEFAULT_NODE_NAME,
   pipeName: DEFAULT_PIPE_NAME,
 });
 const persisted = ref<McpIpcServerSettings | null>(null);
@@ -25,6 +27,33 @@ const loading = ref(false);
 const saving = ref(false);
 const errorMessage = ref("");
 const copiedKind = ref<"" | "pipe" | "config">("");
+let lastAutoSyncedPipe = DEFAULT_PIPE_NAME;
+
+function normalizeNodeName(raw: string): string {
+  return raw.trim();
+}
+
+function defaultPipeForNode(nodeName: string): string {
+  const trimmed = normalizeNodeName(nodeName);
+  if (!trimmed || trimmed.toLowerCase() === DEFAULT_NODE_NAME) {
+    return DEFAULT_PIPE_NAME;
+  }
+  return `${WINDOWS_PIPE_PREFIX}dbx-mcp-${trimmed}`;
+}
+
+function validateNodeName(raw: string): string {
+  const trimmed = normalizeNodeName(raw);
+  if (!trimmed) {
+    return t("settings.mcpIpcValidationNodeRequired");
+  }
+  if (trimmed.length > 64 || trimmed === "." || trimmed === ".." || trimmed.includes("..")) {
+    return t("settings.mcpIpcValidationNodeInvalid");
+  }
+  if (!/^[A-Za-z0-9._-]+$/.test(trimmed)) {
+    return t("settings.mcpIpcValidationNodeInvalid");
+  }
+  return "";
+}
 
 function normalizePipeName(raw: string): string {
   const trimmed = raw.trim();
@@ -58,39 +87,60 @@ function validatePipeName(raw: string): string {
 const isSupported = computed(() => status.value?.supported ?? true);
 const draftValidationError = computed(() => {
   if (!settings.value.enabled) return "";
-  return validatePipeName(settings.value.pipeName);
+  return validateNodeName(settings.value.nodeName) || validatePipeName(settings.value.pipeName);
 });
 
 const hasUnsavedChanges = computed(() => {
   if (!persisted.value) return false;
-  return settings.value.enabled !== persisted.value.enabled || normalizePipeName(settings.value.pipeName) !== normalizePipeName(persisted.value.pipeName);
+  return settings.value.enabled !== persisted.value.enabled || normalizeNodeName(settings.value.nodeName) !== normalizeNodeName(persisted.value.nodeName) || normalizePipeName(settings.value.pipeName) !== normalizePipeName(persisted.value.pipeName);
 });
 
+const activeNodeName = computed(() => status.value?.nodeName || normalizeNodeName(settings.value.nodeName) || DEFAULT_NODE_NAME);
 const activePipeName = computed(() => status.value?.pipeName || normalizePipeName(settings.value.pipeName) || DEFAULT_PIPE_NAME);
+const activeNodes = computed(() => status.value?.activeNodes ?? []);
 const clientCommand = computed(() => status.value?.clientCommand || "dbx-mcp-ipc-client.exe");
 
 const clientConfigJson = computed(() => {
   if (!status.value?.enabled) return "";
-  const entry: { command: string; args?: string[] } = {
-    command: clientCommand.value,
-  };
-  if (activePipeName.value !== DEFAULT_PIPE_NAME) {
-    entry.args = ["--pipe", activePipeName.value];
-  }
-  return JSON.stringify({ mcpServers: { dbx: entry } }, null, 2);
+  return JSON.stringify(
+    {
+      mcpServers: {
+        dbx: {
+          command: clientCommand.value,
+        },
+      },
+    },
+    null,
+    2,
+  );
 });
+
+watch(
+  () => settings.value.nodeName,
+  (nextNode) => {
+    if (loading.value || validateNodeName(nextNode)) return;
+    if (!settings.value.pipeName.trim() || normalizePipeName(settings.value.pipeName).toLowerCase() === lastAutoSyncedPipe.toLowerCase()) {
+      const derived = defaultPipeForNode(nextNode);
+      settings.value.pipeName = derived;
+      lastAutoSyncedPipe = derived;
+    }
+  },
+);
 
 async function loadStatus() {
   loading.value = true;
   errorMessage.value = "";
   try {
     const [loadedSettings, loadedStatus] = await Promise.all([loadMcpIpcServerSettings(), mcpIpcServerStatus()]);
+    const nodeName = loadedSettings.nodeName || DEFAULT_NODE_NAME;
     const normalized: McpIpcServerSettings = {
       enabled: loadedSettings.enabled,
-      pipeName: loadedSettings.pipeName || DEFAULT_PIPE_NAME,
+      nodeName,
+      pipeName: loadedSettings.pipeName || defaultPipeForNode(nodeName),
     };
     settings.value = { ...normalized };
     persisted.value = { ...normalized };
+    lastAutoSyncedPipe = normalizePipeName(normalized.pipeName) || defaultPipeForNode(nodeName);
     status.value = loadedStatus;
   } catch (error) {
     errorMessage.value = translateBackendError(t, error);
@@ -103,9 +153,11 @@ async function applySettings() {
   if (draftValidationError.value) return;
   saving.value = true;
   errorMessage.value = "";
+  const nodeName = normalizeNodeName(settings.value.nodeName) || DEFAULT_NODE_NAME;
   const nextSettings: McpIpcServerSettings = {
     enabled: settings.value.enabled,
-    pipeName: normalizePipeName(settings.value.pipeName) || DEFAULT_PIPE_NAME,
+    nodeName,
+    pipeName: normalizePipeName(settings.value.pipeName) || defaultPipeForNode(nodeName),
   };
   try {
     const nextStatus = await saveMcpIpcServerSettings(nextSettings);
@@ -167,6 +219,11 @@ onMounted(() => {
           <p class="mt-1 text-xs text-muted-foreground">{{ t("settings.mcpIpcPipeHint") }}</p>
         </div>
         <div class="space-y-1.5">
+          <Label for="mcp-ipc-node-name">{{ t("settings.mcpIpcNodeNameLabel") }}</Label>
+          <Input id="mcp-ipc-node-name" v-model="settings.nodeName" :disabled="saving" :placeholder="t('settings.mcpIpcNodeNamePlaceholder')" />
+          <p class="text-[11px] text-muted-foreground">{{ t("settings.mcpIpcNodeNameHint") }}</p>
+        </div>
+        <div class="space-y-1.5">
           <Label for="mcp-ipc-pipe-name">{{ t("settings.mcpIpcPipeNameLabel") }}</Label>
           <Input id="mcp-ipc-pipe-name" v-model="settings.pipeName" :disabled="saving" :placeholder="t('settings.mcpIpcPipeNamePlaceholder')" />
         </div>
@@ -221,12 +278,28 @@ onMounted(() => {
       <div class="space-y-1">
         <Label>{{ t("settings.mcpIpcPipeEndpointLabel") }}</Label>
         <div class="flex min-w-0 items-center gap-2">
-          <code class="min-w-0 flex-1 overflow-x-auto rounded border bg-background px-2 py-1.5 text-xs">{{ activePipeName }}</code>
+          <code class="min-w-0 flex-1 overflow-x-auto rounded border bg-background px-2 py-1.5 text-xs">{{ activeNodeName }} · {{ activePipeName }}</code>
           <Button type="button" variant="outline" size="icon" :title="t('common.copy')" @click="copyText('pipe', activePipeName)">
             <CheckCircle2 v-if="copiedKind === 'pipe'" class="h-3.5 w-3.5 text-green-500" />
             <Copy v-else class="h-3.5 w-3.5" />
           </Button>
         </div>
+      </div>
+
+      <div v-if="activeNodes.length" class="space-y-1.5">
+        <Label>{{ t("settings.mcpIpcActiveNodesLabel") }}</Label>
+        <div class="space-y-1.5 rounded border bg-muted/20 p-2">
+          <div v-for="node in activeNodes" :key="`${node.pid}-${node.nodeName}`" class="flex flex-wrap items-center justify-between gap-2 rounded border bg-background px-2.5 py-1.5 text-xs">
+            <div class="flex min-w-0 items-center gap-2">
+              <span class="font-medium">{{ node.nodeName }}</span>
+              <Badge v-if="status && node.pid === status.pid" variant="secondary" class="text-[10px]">
+                {{ t("settings.mcpIpcCurrentInstanceBadge") }}
+              </Badge>
+            </div>
+            <code class="truncate text-[11px] text-muted-foreground">{{ node.pipeName }} (PID {{ node.pid }})</code>
+          </div>
+        </div>
+        <p class="text-[11px] text-muted-foreground">{{ t("settings.mcpIpcActiveNodesHint") }}</p>
       </div>
 
       <div class="space-y-1">

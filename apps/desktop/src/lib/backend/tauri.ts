@@ -1079,8 +1079,17 @@ export interface McpHttpServerStatus {
   recentLogs: string[];
 }
 
+export interface McpIpcActiveNode {
+  nodeName: string;
+  pipeName: string;
+  pid: number;
+  dataDir: string;
+  startedAt: string;
+}
+
 export interface McpIpcServerSettings {
   enabled: boolean;
+  nodeName: string;
   pipeName: string;
 }
 
@@ -1088,11 +1097,14 @@ export interface McpIpcServerStatus {
   supported: boolean;
   enabled: boolean;
   running: boolean;
+  nodeName: string | null;
   pipeName: string | null;
+  pid: number;
   clientCommand: string | null;
   dataDir: string;
   lastError: string | null;
   recentLogs: string[];
+  activeNodes: McpIpcActiveNode[];
 }
 
 export interface WebMcpHttpStatus {

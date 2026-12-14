@@ -1168,6 +1168,7 @@ export type {
   McpServerStatus,
   McpHttpServerSettings,
   McpHttpServerStatus,
+  McpIpcActiveNode,
   McpIpcServerSettings,
   McpIpcServerStatus,
   WebMcpHttpStatus,

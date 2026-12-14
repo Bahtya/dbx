@@ -1,3 +1,5 @@
+pub mod router;
+
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -7,6 +9,12 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+
+pub use router::{
+    default_nodes_dir, discover_live_nodes, list_aggregated_tools_for_cli, list_nodes_summary, normalize_node_name,
+    probe_all_nodes, resolve_node_pipe_name, run_multi_node_router, McpIpcNodeEntry, RouterConfig,
+    DEFAULT_IPC_NODE_NAME,
+};
 
 pub const DEFAULT_PIPE_NAME: &str = r"\\.\pipe\dbx-mcp";
 pub const WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\";
@@ -18,6 +26,7 @@ pub enum ClientMode {
     Bridge,
     Check,
     ListTools { json: bool },
+    ListNodes { json: bool },
     Help,
     Version,
 }
@@ -25,6 +34,9 @@ pub enum ClientMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientConfig {
     pub pipe_override: Option<String>,
+    pub node_override: Option<String>,
+    pub default_node: Option<String>,
+    pub nodes_dir_override: Option<PathBuf>,
     pub data_dir_override: Option<PathBuf>,
     pub connect_timeout: Duration,
     pub mode: ClientMode,
@@ -34,6 +46,9 @@ impl Default for ClientConfig {
     fn default() -> Self {
         Self {
             pipe_override: None,
+            node_override: None,
+            default_node: None,
+            nodes_dir_override: None,
             data_dir_override: None,
             connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
             mode: ClientMode::Bridge,
@@ -57,22 +72,29 @@ pub struct ServerProbeResult {
 }
 
 pub fn usage_text() -> &'static str {
-    "DBX MCP IPC Client (Windows Named Pipe <-> MCP stdio bridge)\n\
+    "DBX MCP IPC Client (Windows Named Pipe <-> MCP stdio multi-node router)\n\
      \n\
      Usage:\n\
        dbx-mcp-ipc-client [OPTIONS]\n\
      \n\
      Options:\n\
-       --pipe <name>                 Override Named Pipe path or name (default: \\\\.\\pipe\\dbx-mcp)\n\
-       --data-dir <path>             Override DBX data directory used to read mcp-ipc-pipe\n\
+       --node <name>                 Pin client to one running DBX node name (direct passthrough)\n\
+       --default-node <name>         Default DBX node name in multi-node router mode\n\
+       --nodes-dir <path>            Override shared DBX IPC node registry directory\n\
+       --pipe <name>                 Override Named Pipe path or name (direct passthrough)\n\
+       --data-dir <path>             Override DBX data directory used for legacy pipe discovery\n\
        --connect-timeout-ms <ms>     Retry budget when pipe is temporarily busy (default: 3000)\n\
-       --check                       Connect, initialize MCP session, and print server summary\n\
-       --list-tools                  Connect and list tools exposed by the DBX IPC server\n\
-       --json                        Output --list-tools as JSON\n\
+       --list-nodes                  List all currently running DBX IPC nodes\n\
+       --check                       Connect, initialize MCP session(s), and print summary\n\
+       --list-tools                  Connect and list tools exposed by the DBX IPC router/server\n\
+       --json                        Output --list-tools or --list-nodes as JSON\n\
        -V, --version                 Print version and exit\n\
        -h, --help                    Print this help and exit\n\
      \n\
      Environment:\n\
+       DBX_MCP_IPC_NODE              Pin client to a specific DBX node name\n\
+       DBX_MCP_IPC_DEFAULT_NODE      Default DBX node name in multi-node router mode\n\
+       DBX_MCP_IPC_NODES_DIR         Override DBX IPC node registry directory\n\
        DBX_MCP_IPC_PIPE              Override Named Pipe path or name\n\
        DBX_DATA_DIR                  Override DBX data directory for pipe discovery"
 }
@@ -85,6 +107,7 @@ where
     let mut config = ClientConfig::default();
     let mut check = false;
     let mut list_tools = false;
+    let mut list_nodes = false;
     let mut json_output = false;
     let mut iter = args.into_iter().map(Into::into);
 
@@ -100,7 +123,20 @@ where
             }
             "--check" => check = true,
             "--list-tools" => list_tools = true,
+            "--list-nodes" => list_nodes = true,
             "--json" => json_output = true,
+            "--node" => {
+                let value = iter.next().ok_or_else(|| "missing value for --node".to_string())?;
+                config.node_override = Some(value);
+            }
+            "--default-node" => {
+                let value = iter.next().ok_or_else(|| "missing value for --default-node".to_string())?;
+                config.default_node = Some(value);
+            }
+            "--nodes-dir" => {
+                let value = iter.next().ok_or_else(|| "missing value for --nodes-dir".to_string())?;
+                config.nodes_dir_override = Some(PathBuf::from(value));
+            }
             "--pipe" => {
                 let value = iter.next().ok_or_else(|| "missing value for --pipe".to_string())?;
                 config.pipe_override = Some(value);
@@ -115,7 +151,13 @@ where
                 config.connect_timeout = Duration::from_millis(ms);
             }
             _ => {
-                if let Some(value) = arg.strip_prefix("--pipe=") {
+                if let Some(value) = arg.strip_prefix("--node=") {
+                    config.node_override = Some(value.to_string());
+                } else if let Some(value) = arg.strip_prefix("--default-node=") {
+                    config.default_node = Some(value.to_string());
+                } else if let Some(value) = arg.strip_prefix("--nodes-dir=") {
+                    config.nodes_dir_override = Some(PathBuf::from(value));
+                } else if let Some(value) = arg.strip_prefix("--pipe=") {
                     config.pipe_override = Some(value.to_string());
                 } else if let Some(value) = arg.strip_prefix("--data-dir=") {
                     config.data_dir_override = Some(PathBuf::from(value));
@@ -130,17 +172,20 @@ where
         }
     }
 
-    if check && list_tools {
-        return Err("cannot combine --check and --list-tools".to_string());
+    let mode_count = u8::from(check) + u8::from(list_tools) + u8::from(list_nodes);
+    if mode_count > 1 {
+        return Err("cannot combine --check, --list-tools, and --list-nodes".to_string());
     }
-    if json_output && !list_tools {
-        return Err("--json can only be used together with --list-tools".to_string());
+    if json_output && !list_tools && !list_nodes {
+        return Err("--json can only be used together with --list-tools or --list-nodes".to_string());
     }
 
     config.mode = if check {
         ClientMode::Check
     } else if list_tools {
         ClientMode::ListTools { json: json_output }
+    } else if list_nodes {
+        ClientMode::ListNodes { json: json_output }
     } else {
         ClientMode::Bridge
     };
@@ -445,8 +490,16 @@ mod tests {
         assert_eq!(list.data_dir_override, Some(PathBuf::from(r"C:\dbx-data")));
         assert_eq!(list.mode, ClientMode::ListTools { json: true });
 
+        let nodes_cmd = parse_args(["--list-nodes", "--json", "--default-node", "prod"]).unwrap();
+        assert_eq!(nodes_cmd.default_node.as_deref(), Some("prod"));
+        assert_eq!(nodes_cmd.mode, ClientMode::ListNodes { json: true });
+
+        let pinned = parse_args(["--node=ssh-bastion"]).unwrap();
+        assert_eq!(pinned.node_override.as_deref(), Some("ssh-bastion"));
+
         assert!(parse_args(["--json"]).is_err());
         assert!(parse_args(["--check", "--list-tools"]).is_err());
+        assert!(parse_args(["--list-nodes", "--list-tools"]).is_err());
         assert!(parse_args(["--unknown-flag"]).is_err());
     }
 

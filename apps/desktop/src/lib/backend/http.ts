@@ -2786,7 +2786,7 @@ export async function rotateMcpHttpServerToken(): Promise<import("@/lib/backend/
 }
 
 export async function loadMcpIpcServerSettings(): Promise<import("@/lib/backend/tauri").McpIpcServerSettings> {
-  return { enabled: false, pipeName: "\\\\.\\pipe\\dbx-mcp" };
+  return { enabled: false, nodeName: "default", pipeName: "\\\\.\\pipe\\dbx-mcp" };
 }
 
 export async function saveMcpIpcServerSettings(_settings: import("@/lib/backend/tauri").McpIpcServerSettings): Promise<import("@/lib/backend/tauri").McpIpcServerStatus> {
@@ -2794,7 +2794,7 @@ export async function saveMcpIpcServerSettings(_settings: import("@/lib/backend/
 }
 
 export async function mcpIpcServerStatus(): Promise<import("@/lib/backend/tauri").McpIpcServerStatus> {
-  return { supported: false, enabled: false, running: false, pipeName: null, clientCommand: null, dataDir: "", lastError: null, recentLogs: [] };
+  return { supported: false, enabled: false, running: false, nodeName: null, pipeName: null, pid: 0, clientCommand: null, dataDir: "", lastError: null, recentLogs: [], activeNodes: [] };
 }
 
 export async function loadWebMcpHttpStatus(): Promise<import("@/lib/backend/tauri").WebMcpHttpStatus> {

@@ -1,3 +1,9 @@
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
 #[cfg(not(windows))]
 use std::{io, sync::Arc};
 
@@ -8,8 +14,129 @@ use tokio_util::sync::CancellationToken;
 use crate::DbxBackend;
 
 pub const DEFAULT_NAMED_PIPE_NAME: &str = r"\\.\pipe\dbx-mcp";
+pub const DEFAULT_IPC_NODE_NAME: &str = "default";
 pub const WINDOWS_PIPE_PREFIX: &str = r"\\.\pipe\";
 pub const MCP_IPC_PIPE_FILE_NAME: &str = "mcp-ipc-pipe";
+pub const MCP_IPC_NODES_DIR_NAME: &str = "mcp-ipc-nodes";
+pub const MCP_IPC_NODES_DIR_ENV: &str = "DBX_MCP_IPC_NODES_DIR";
+
+/// Shared registry record written per live DBX Desktop instance so multi-node
+/// `dbx-mcp-ipc-client` routers can discover and route across running DBX apps.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpIpcNodeEntry {
+    pub node_name: String,
+    pub pipe_name: String,
+    pub pid: u32,
+    pub data_dir: String,
+    pub started_at: String,
+}
+
+/// Validates and normalizes an IPC node name (`default`, `prod`, `ssh-bastion`, etc.).
+pub fn normalize_ipc_node_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("MCP IPC node name cannot be empty".to_string());
+    }
+    if trimmed.len() > 64 {
+        return Err("MCP IPC node name must be 64 characters or fewer".to_string());
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err("MCP IPC node name cannot contain relative path segments".to_string());
+    }
+    if !trimmed.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.')) {
+        return Err(
+            "MCP IPC node name may contain only ASCII letters, digits, hyphens (-), underscores (_), and dots (.)"
+                .to_string(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Derives the default Windows Named Pipe path for a normalized IPC node name.
+pub fn default_pipe_name_for_node(node_name: &str) -> String {
+    if node_name.eq_ignore_ascii_case(DEFAULT_IPC_NODE_NAME) {
+        DEFAULT_NAMED_PIPE_NAME.to_string()
+    } else {
+        format!("{WINDOWS_PIPE_PREFIX}dbx-mcp-{node_name}")
+    }
+}
+
+/// Returns the shared registry directory for active DBX IPC nodes (`~/.dbx/mcp-ipc-nodes`).
+pub fn default_ipc_nodes_dir() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(MCP_IPC_NODES_DIR_ENV).filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    dirs::home_dir().map(|home| home.join(".dbx").join(MCP_IPC_NODES_DIR_NAME))
+}
+
+/// Enumerates currently open Windows Named Pipe paths (lowercased).
+pub fn live_windows_pipe_names() -> Option<HashSet<String>> {
+    #[cfg(windows)]
+    {
+        let entries = fs::read_dir(WINDOWS_PIPE_PREFIX).ok()?;
+        let mut names = HashSet::new();
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let pipe = format!("{WINDOWS_PIPE_PREFIX}{}", file_name.to_string_lossy());
+            names.insert(pipe.to_ascii_lowercase());
+        }
+        Some(names)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Reads registered `node-*.json` entries from `nodes_dir`, optionally filtering
+/// out stale entries whose Named Pipe is no longer active on Windows.
+pub fn list_ipc_node_entries(nodes_dir: &Path, filter_live_pipes: bool) -> Vec<McpIpcNodeEntry> {
+    let Ok(read_dir) = fs::read_dir(nodes_dir) else {
+        return Vec::new();
+    };
+    let live_pipes = if filter_live_pipes { live_windows_pipe_names() } else { None };
+    let mut entries = Vec::new();
+    for dir_entry in read_dir.flatten() {
+        let path = dir_entry.path();
+        let is_node_file = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("node-") && name.ends_with(".json"));
+        if !is_node_file {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut entry) = serde_json::from_str::<McpIpcNodeEntry>(&content) else {
+            continue;
+        };
+        if let Ok(normalized_node) = normalize_ipc_node_name(&entry.node_name) {
+            entry.node_name = normalized_node;
+        } else {
+            continue;
+        }
+        if let Ok(normalized_pipe) = normalize_windows_pipe_name(&entry.pipe_name) {
+            entry.pipe_name = normalized_pipe;
+        } else {
+            continue;
+        }
+        if let Some(live) = &live_pipes {
+            if !live.contains(&entry.pipe_name.to_ascii_lowercase()) {
+                continue;
+            }
+        }
+        entries.push(entry);
+    }
+    entries.sort_by(|left, right| {
+        left.node_name
+            .to_ascii_lowercase()
+            .cmp(&right.node_name.to_ascii_lowercase())
+            .then_with(|| left.pid.cmp(&right.pid))
+    });
+    entries
+}
 
 /// Broadcasts MCP permission, connection, or plugin changes to active IPC
 /// sessions so clients refresh their tool/resource lists without reconnecting.
@@ -338,5 +465,39 @@ mod tests {
         notifier.notify_change();
         assert!(rx_a.try_recv().is_ok());
         assert!(rx_b.try_recv().is_ok());
+    }
+
+    #[test]
+    fn normalizes_and_derives_pipe_names_for_nodes() {
+        assert_eq!(super::normalize_ipc_node_name(" default ").unwrap(), "default");
+        assert_eq!(super::normalize_ipc_node_name("prod-ssh_1.eu").unwrap(), "prod-ssh_1.eu");
+        assert_eq!(super::default_pipe_name_for_node("default"), DEFAULT_NAMED_PIPE_NAME);
+        assert_eq!(super::default_pipe_name_for_node("prod"), r"\\.\pipe\dbx-mcp-prod");
+
+        assert!(super::normalize_ipc_node_name("").is_err());
+        assert!(super::normalize_ipc_node_name("..").is_err());
+        assert!(super::normalize_ipc_node_name("bad node").is_err());
+        assert!(super::normalize_ipc_node_name("bad/node").is_err());
+    }
+
+    #[test]
+    fn lists_sorted_valid_node_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("node-200.json"),
+            r#"{"nodeName":"zeta","pipeName":"\\\\.\\pipe\\dbx-mcp-zeta","pid":200,"dataDir":"C:\\dbx","startedAt":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("node-100.json"),
+            r#"{"nodeName":"alpha","pipeName":"\\\\.\\pipe\\dbx-mcp-alpha","pid":100,"dataDir":"C:\\dbx","startedAt":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("ignored.txt"), "ignore").unwrap();
+
+        let entries = super::list_ipc_node_entries(dir.path(), false);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].node_name, "alpha");
+        assert_eq!(entries[1].node_name, "zeta");
     }
 }

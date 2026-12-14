@@ -239,8 +239,8 @@ fn should_setup_desktop_tray(target_os: &str, show_tray_icon: bool, linux_appind
         && (matches!(target_os, "macos" | "windows") || (target_os == "linux" && linux_appindicator_available))
 }
 
-fn should_enable_single_instance(debug_build: bool) -> bool {
-    !debug_build
+fn should_enable_single_instance(_debug_build: bool) -> bool {
+    false
 }
 
 fn startup_data_dir_mode(mode: &data_dir::DataDirMode) -> &'static str {
@@ -1754,9 +1754,9 @@ mod tests {
     }
 
     #[test]
-    fn keeps_single_instance_for_release_builds_only() {
+    fn disables_single_instance_for_multi_instance_desktop() {
         assert!(!should_enable_single_instance(true));
-        assert!(should_enable_single_instance(false));
+        assert!(!should_enable_single_instance(false));
     }
 
     #[test]
