@@ -1359,7 +1359,6 @@ pub async fn list_aggregated_tools_for_cli(config: &RouterConfig) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     #[test]
     fn merges_tools_across_nodes_and_injects_optional_node_parameter() {
@@ -1405,7 +1404,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn routes_across_two_real_windows_named_pipe_nodes_and_forwards_hotplug() {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
         use tokio::net::windows::named_pipe::ServerOptions;
 
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp-tests");
