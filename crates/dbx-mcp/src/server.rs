@@ -6963,9 +6963,16 @@ impl ServerHandler for DbxMcpServer {
     }
 
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
-            .with_server_info(Implementation::new("dbx", env!("CARGO_PKG_VERSION")))
-            .with_instructions("Use DBX connections to inspect schemas and query databases safely.")
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_tool_list_changed()
+                .enable_resources()
+                .enable_resources_list_changed()
+                .build(),
+        )
+        .with_server_info(Implementation::new("dbx", env!("CARGO_PKG_VERSION")))
+        .with_instructions("Use DBX connections to inspect schemas and query databases safely.")
     }
 
     async fn list_resources(

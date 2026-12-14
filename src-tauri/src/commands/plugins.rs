@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use dbx_core::agent_service::AgentProgressEvent;
 use dbx_core::jdbc::{
@@ -390,6 +390,7 @@ pub async fn rollback_plugin(
 #[tauri::command]
 pub async fn uninstall_plugin(
     state: State<'_, Arc<AppState>>,
+    ipc_service: State<'_, Arc<super::mcp_ipc_server::McpIpcServerState>>,
     file_state: State<'_, crate::commands::plugin_file::PluginFileState>,
     plugin_id: String,
 ) -> Result<Vec<InstalledPluginInfo>, String> {
@@ -427,6 +428,7 @@ pub async fn uninstall_plugin(
     if let Err(error) = state.storage.forget_plugin_permissions(&plugin_id).await {
         log::warn!("Failed to clear permissions of uninstalled plugin {plugin_id}: {error}");
     }
+    ipc_service.notify_policy_changed();
     list_plugins(state).await
 }
 
@@ -666,6 +668,9 @@ fn emit_plugin_runtime_replaced(app: &AppHandle, plugin: &InstalledPlugin) {
             "version": plugin.manifest.version,
         }),
     );
+    if let Some(ipc_service) = app.try_state::<Arc<super::mcp_ipc_server::McpIpcServerState>>() {
+        ipc_service.notify_policy_changed();
+    }
 }
 
 async fn stop_replaced_plugin_runtime(state: &Arc<AppState>, plugin: &InstalledPlugin) -> Result<(), String> {

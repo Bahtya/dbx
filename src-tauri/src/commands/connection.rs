@@ -1558,11 +1558,14 @@ mod tests {
 #[tauri::command]
 pub async fn save_connections(
     state: State<'_, Arc<AppState>>,
+    ipc_service: State<'_, Arc<super::mcp_ipc_server::McpIpcServerState>>,
     configs: Vec<ConnectionConfig>,
     removed_ids: Option<Vec<String>>,
 ) -> Result<(), String> {
     let configs: Vec<ConnectionConfig> = configs.into_iter().map(|config| config.canonicalized()).collect();
-    save_connection_configs(state.inner(), &configs, removed_ids.unwrap_or_default()).await
+    save_connection_configs(state.inner(), &configs, removed_ids.unwrap_or_default()).await?;
+    ipc_service.notify_policy_changed();
+    Ok(())
 }
 
 async fn save_connection_configs(
@@ -1725,8 +1728,14 @@ async fn load_connection_configs(state: &AppState) -> Result<Vec<ConnectionConfi
 }
 
 #[tauri::command]
-pub async fn save_sidebar_layout(state: State<'_, Arc<AppState>>, layout: serde_json::Value) -> Result<(), String> {
-    state.storage.save_sidebar_layout(&layout).await
+pub async fn save_sidebar_layout(
+    state: State<'_, Arc<AppState>>,
+    ipc_service: State<'_, Arc<super::mcp_ipc_server::McpIpcServerState>>,
+    layout: serde_json::Value,
+) -> Result<(), String> {
+    state.storage.save_sidebar_layout(&layout).await?;
+    ipc_service.notify_policy_changed();
+    Ok(())
 }
 
 #[tauri::command]

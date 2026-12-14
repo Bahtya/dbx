@@ -469,11 +469,14 @@ pub async fn list_mcp_plugin_scopes(
 #[tauri::command]
 pub async fn save_plugin_mcp_grant(
     state: State<'_, Arc<AppState>>,
+    ipc_service: State<'_, Arc<super::mcp_ipc_server::McpIpcServerState>>,
     plugin_id: String,
     grant: dbx_core::storage::PluginMcpGrant,
     approve_current: bool,
 ) -> Result<dbx_core::plugin_mcp::PluginMcpView, String> {
-    dbx_core::plugin_mcp::save_plugin_grant(state.inner(), &plugin_id, grant, approve_current).await
+    let view = dbx_core::plugin_mcp::save_plugin_grant(state.inner(), &plugin_id, grant, approve_current).await?;
+    ipc_service.notify_policy_changed();
+    Ok(view)
 }
 
 #[tauri::command]
@@ -486,6 +489,7 @@ pub async fn load_mcp_access_policy(
 #[tauri::command]
 pub async fn set_mcp_plugin_scope_rule(
     state: State<'_, Arc<AppState>>,
+    ipc_service: State<'_, Arc<super::mcp_ipc_server::McpIpcServerState>>,
     connection_id: String,
     kind: String,
     value: Option<String>,
@@ -495,20 +499,30 @@ pub async fn set_mcp_plugin_scope_rule(
     let access =
         dbx_core::plugin_mcp::set_scope_rule(&state, &connection_id, &kind, value.as_deref(), rule, sub_scope).await?;
     super::mcp_bridge::clear_mcp_sql_approvals();
+    ipc_service.notify_policy_changed();
     Ok(access)
 }
 
 #[tauri::command]
-pub async fn reset_invalid_mcp_access_policy(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+pub async fn reset_invalid_mcp_access_policy(
+    state: State<'_, Arc<AppState>>,
+    ipc_service: State<'_, Arc<super::mcp_ipc_server::McpIpcServerState>>,
+) -> Result<(), String> {
     state.storage.reset_invalid_mcp_access_policy().await?;
     super::mcp_bridge::clear_mcp_sql_approvals();
+    ipc_service.notify_policy_changed();
     Ok(())
 }
 
 #[tauri::command]
-pub async fn save_mcp_global_policy(state: State<'_, Arc<AppState>>, policy: McpGlobalPolicy) -> Result<(), String> {
+pub async fn save_mcp_global_policy(
+    state: State<'_, Arc<AppState>>,
+    ipc_service: State<'_, Arc<super::mcp_ipc_server::McpIpcServerState>>,
+    policy: McpGlobalPolicy,
+) -> Result<(), String> {
     state.storage.save_mcp_global_policy(&policy).await?;
     super::mcp_bridge::clear_mcp_sql_approvals();
+    ipc_service.notify_policy_changed();
     Ok(())
 }
 

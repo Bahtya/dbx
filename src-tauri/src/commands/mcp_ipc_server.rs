@@ -10,8 +10,8 @@ use std::{
 
 use dbx_core::{connection::AppState, storage::McpIpcServerSettings};
 #[cfg(windows)]
-use dbx_mcp::{bind_named_pipe, serve_named_pipe_on_first_instance, DbxBackend, LocalBackend};
-use dbx_mcp::{normalize_windows_pipe_name, MCP_IPC_PIPE_FILE_NAME};
+use dbx_mcp::{bind_named_pipe, serve_named_pipe_on_first_instance_with_notifier, DbxBackend, LocalBackend};
+use dbx_mcp::{normalize_windows_pipe_name, McpIpcChangeNotifier, MCP_IPC_PIPE_FILE_NAME};
 use serde::Serialize;
 use tauri::State;
 use tokio_util::sync::CancellationToken;
@@ -27,6 +27,7 @@ pub struct McpIpcServerState {
     diagnostics: Arc<Mutex<McpIpcServerDiagnostics>>,
     supervisor: Mutex<Option<HealthSupervisor>>,
     next_supervisor_id: AtomicU64,
+    change_notifier: McpIpcChangeNotifier,
 }
 
 struct RunningServer {
@@ -68,7 +69,12 @@ impl McpIpcServerState {
             diagnostics: Arc::new(Mutex::new(McpIpcServerDiagnostics::default())),
             supervisor: Mutex::new(None),
             next_supervisor_id: AtomicU64::new(1),
+            change_notifier: McpIpcChangeNotifier::new(),
         }
+    }
+
+    pub fn notify_policy_changed(&self) {
+        self.change_notifier.notify_change();
     }
 
     fn pipe_file_path(&self) -> PathBuf {
@@ -203,11 +209,18 @@ impl McpIpcServerState {
         let diagnostics = self.diagnostics.clone();
         let backend: Arc<dyn DbxBackend> = Arc::new(LocalBackend::from_app_state(app_state, self.data_dir.clone()));
         let shutdown = cancellation.clone();
+        let notifier = self.change_notifier.clone();
         let pipe_for_task = pipe_name.to_string();
         let pipe_for_log = pipe_name.to_string();
         let task = tauri::async_runtime::spawn(async move {
-            let result =
-                serve_named_pipe_on_first_instance(backend, pipe_for_task, first_instance, shutdown.clone()).await;
+            let result = serve_named_pipe_on_first_instance_with_notifier(
+                backend,
+                pipe_for_task,
+                first_instance,
+                shutdown.clone(),
+                notifier,
+            )
+            .await;
             if let Err(error) = result {
                 let mut diagnostics = diagnostics.lock().unwrap_or_else(|error| error.into_inner());
                 let message = format!("MCP IPC service stopped unexpectedly: {error}");
@@ -426,5 +439,13 @@ mod tests {
 
         drop(service);
         assert!(!dir.path().join(dbx_mcp::MCP_IPC_PIPE_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn notify_policy_changed_signals_ipc_subscribers() {
+        let service = McpIpcServerState::new(std::env::temp_dir());
+        let mut rx = service.change_notifier.subscribe();
+        service.notify_policy_changed();
+        assert!(rx.try_recv().is_ok());
     }
 }
