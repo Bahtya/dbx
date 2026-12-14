@@ -59,7 +59,7 @@ export interface SettingsSearchEntry {
 export interface SettingsSearchRoute {
   syncMethodTab?: "webdav" | "s3" | "snippet" | "local";
   mcpManagementTab?: "access" | "permissions" | "capabilities";
-  mcpTransportTab?: "stdio" | "http";
+  mcpTransportTab?: "stdio" | "http" | "ipc";
   mcpCapabilityTarget?: McpCapabilityNavigationTarget;
   formatterMode?: "form" | "json";
 }
@@ -999,6 +999,10 @@ export const SETTINGS_SEARCH_DEFINITIONS: readonly SettingsSearchDefinition[] = 
   },
   { id: "mcp-http-endpoint-label", category: "mcp", titleKey: "settings.mcpHttpEndpointLabel", targetId: "mcp-http", route: { mcpManagementTab: "access", mcpTransportTab: "http" }, visible: desktopOnly },
   { id: "mcp-http-client-config-title", category: "mcp", titleKey: "settings.mcpHttpClientConfigTitle", targetId: "mcp-http", route: { mcpManagementTab: "access", mcpTransportTab: "http" } },
+  { id: "mcp-ipc-service-title", category: "mcp", titleKey: "settings.mcpIpcServiceTitle", targetId: "mcp-ipc", route: { mcpManagementTab: "access", mcpTransportTab: "ipc" }, visible: desktopOnly, keywordKeys: ["settings.mcpIpcServiceDescription"] },
+  { id: "mcp-ipc-pipe-name-label", category: "mcp", titleKey: "settings.mcpIpcPipeNameLabel", targetId: "mcp-ipc", route: { mcpManagementTab: "access", mcpTransportTab: "ipc" }, visible: desktopOnly, keywordKeys: ["settings.mcpIpcPipeTitle", "settings.mcpIpcPipeHint"] },
+  { id: "mcp-ipc-pipe-endpoint-label", category: "mcp", titleKey: "settings.mcpIpcPipeEndpointLabel", targetId: "mcp-ipc", route: { mcpManagementTab: "access", mcpTransportTab: "ipc" }, visible: desktopOnly },
+  { id: "mcp-ipc-client-binary-label", category: "mcp", titleKey: "settings.mcpIpcClientBinaryLabel", targetId: "mcp-ipc", route: { mcpManagementTab: "access", mcpTransportTab: "ipc" }, visible: desktopOnly },
   { id: "mcp-query-timeout", category: "mcp", titleKey: "settings.mcpQueryTimeout", descriptionKey: "settings.mcpQueryTimeoutDescription", targetId: "mcp-query-timeout", route: { mcpManagementTab: "access" } },
   {
     id: "mcp-prompt-high-risk-sql",

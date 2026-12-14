@@ -430,7 +430,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     #[test]
     fn parses_cli_arguments() {
@@ -573,6 +573,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn connects_and_bridges_over_real_windows_named_pipe() {
+        use tokio::io::AsyncReadExt;
         use tokio::net::windows::named_pipe::ServerOptions;
 
         let pipe_name = format!(r"\\.\pipe\dbx-mcp-client-test-{}", uuid::Uuid::new_v4().simple());

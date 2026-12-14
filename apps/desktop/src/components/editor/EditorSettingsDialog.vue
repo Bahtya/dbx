@@ -14468,7 +14468,7 @@ LIMIT 100;</pre>
                         </div>
                       </TabsContent>
 
-                      <TabsContent v-if="!isWeb" value="ipc" class="m-0 space-y-4">
+                      <TabsContent v-if="!isWeb" value="ipc" data-settings-search-id="mcp-ipc" class="m-0 space-y-4">
                         <McpIpcServerSection />
                       </TabsContent>
 
