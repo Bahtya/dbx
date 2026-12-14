@@ -75,44 +75,82 @@ pub fn is_numeric_search_column(column: &DatabaseSearchColumn) -> bool {
     NUMBER_TYPES.iter().any(|number_type| data_type.contains(number_type))
 }
 
-pub fn build_database_search_sql(options: DatabaseSearchSqlOptions) -> Option<DatabaseSearchSql> {
-    let term = clean_term(&options.term);
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableSearchConditions {
+    pub where_clause: String,
+    pub searchable_columns: Vec<String>,
+}
+
+/// 单表搜索条件拼装：数据搜索单表查询与多表探测分支共用，
+/// 保证两条路径对同一表同一关键词产出完全一致的 WHERE 条件。
+pub fn build_table_search_conditions(
+    database_type: Option<DatabaseType>,
+    driver_profile: Option<&str>,
+    columns: &[DatabaseSearchColumn],
+    term: &str,
+) -> Option<TableSearchConditions> {
+    let term = clean_term(term);
     if term.is_empty() {
         return None;
     }
 
-    let text_columns: Vec<_> = options.columns.iter().filter(|column| is_text_search_column(column)).collect();
+    let text_columns: Vec<_> = columns.iter().filter(|column| is_text_search_column(column)).collect();
     let numeric_term = parse_numeric_term(&term);
     let numeric_columns: Vec<_> = if numeric_term.is_some() {
-        options.columns.iter().filter(|column| is_numeric_search_column(column)).collect()
+        columns.iter().filter(|column| is_numeric_search_column(column)).collect()
     } else {
         Vec::new()
     };
 
     let mut conditions = Vec::new();
     for column in &text_columns {
-        let identifier = quote_table_identifier(options.database_type, &column.name);
-        conditions.push(format!(
-            "{} LIKE {} ESCAPE '~'",
-            text_cast_expression(options.database_type, options.driver_profile.as_deref(), &identifier),
-            sql_string_literal(&like_pattern(&term))
-        ));
+        let identifier = quote_table_identifier(database_type, &column.name);
+        conditions.push(text_search_condition(database_type, driver_profile, column, &identifier, &term));
     }
     for column in &numeric_columns {
-        let identifier = quote_table_identifier(options.database_type, &column.name);
-        conditions.push(format!("{identifier} = {}", numeric_term.as_deref().unwrap_or_default()));
+        let identifier = quote_table_identifier(database_type, &column.name);
+        let literal = crate::data_grid_sql::clickhouse_float_predicate_literal(
+            numeric_term.as_deref().unwrap_or_default().to_string(),
+            database_type,
+            Some(&column.data_type),
+        );
+        conditions.push(format!("{identifier} = {literal}"));
     }
     if conditions.is_empty() {
         return None;
     }
 
+    Some(TableSearchConditions {
+        where_clause: conditions.join(" OR "),
+        searchable_columns: text_columns
+            .iter()
+            .chain(numeric_columns.iter())
+            .map(|column| column.name.clone())
+            .collect(),
+    })
+}
+
+pub fn build_database_search_sql(options: DatabaseSearchSqlOptions) -> Option<DatabaseSearchSql> {
+    let conditions = build_table_search_conditions(
+        options.database_type,
+        options.driver_profile.as_deref(),
+        &options.columns,
+        &options.term,
+    )?;
     let table = qualified_table_name(options.database_type, options.schema.as_deref(), &options.table_name);
-    let where_clause = conditions.join(" OR ");
+    let where_clause = conditions.where_clause;
     let limit = clamp_limit(options.limit);
-    let searchable_columns =
-        text_columns.iter().chain(numeric_columns.iter()).map(|column| column.name.clone()).collect();
+    let searchable_columns = conditions.searchable_columns;
 
     let sql = match pagination_strategy(options.database_type, PaginationContext::BoundedRead) {
+        // Teradata spells the row cap as `TOP n` and rejects `LIMIT` (#14604). This
+        // query never pages, so `TOP` expresses the limit exactly.
+        _ if options.database_type == Some(DatabaseType::Teradata) => {
+            format!("SELECT TOP {limit} * FROM {table} WHERE ({where_clause});")
+        }
+        // Totality arm: the guard above already handled Teradata.
+        TablePaginationStrategy::TeradataTop => format!("SELECT TOP {limit} * FROM {table} WHERE ({where_clause})"),
         TablePaginationStrategy::SqlServerTop => format!("SELECT TOP {limit} * FROM {table} WHERE ({where_clause})"),
         TablePaginationStrategy::IrisTop => format!("SELECT TOP {limit} * FROM {table} WHERE ({where_clause})"),
         TablePaginationStrategy::InformixFirst => format!("SELECT FIRST {limit} * FROM {table} WHERE ({where_clause})"),
@@ -127,7 +165,11 @@ pub fn build_database_search_sql(options: DatabaseSearchSqlOptions) -> Option<Da
             format!("SELECT * FROM (SELECT * FROM {table} WHERE ({where_clause})) WHERE ROWNUM <= {limit}")
         }
         TablePaginationStrategy::AgentMaxRows => format!("SELECT * FROM {table} WHERE ({where_clause});"),
-        TablePaginationStrategy::QuestDbLimit | TablePaginationStrategy::LimitOffset => {
+        TablePaginationStrategy::QuestDbLimit
+        | TablePaginationStrategy::LimitOffset
+        // Bounded search reads never offset; a bare `LIMIT` is valid in the
+        // OFFSET-first engines' grammar too (Trino/PrestoDB, #16800).
+        | TablePaginationStrategy::OffsetLimit => {
             format!("SELECT * FROM {table} WHERE ({where_clause}) LIMIT {limit};")
         }
         TablePaginationStrategy::Unbounded => format!("SELECT * FROM {table} WHERE ({where_clause})"),
@@ -168,7 +210,12 @@ pub fn build_search_result_where(options: SearchResultWhereOptions) -> String {
             if value.is_null() {
                 format!("{identifier} IS NULL")
             } else {
-                format!("{identifier} = {}", sql_value_literal(options.database_type, column, value))
+                let literal = crate::data_grid_sql::clickhouse_float_predicate_literal(
+                    sql_value_literal(options.database_type, column, value),
+                    options.database_type,
+                    Some(&column.data_type),
+                );
+                format!("{identifier} = {literal}")
             }
         })
         .collect::<Vec<_>>()
@@ -179,7 +226,7 @@ fn clean_term(term: &str) -> String {
     term.trim().to_string()
 }
 
-fn clamp_limit(limit: Option<usize>) -> usize {
+pub(crate) fn clamp_limit(limit: Option<usize>) -> usize {
     limit.unwrap_or(20).clamp(1, 100)
 }
 
@@ -215,8 +262,23 @@ fn parse_numeric_term(term: &str) -> Option<String> {
     }
 }
 
-fn sql_string_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
+/// MySQL (default sql_mode), GoldenDB, Spark SQL and ClickHouse read `\` as an
+/// escape inside string literals, so a backslash must be doubled to reach the
+/// server as itself.
+fn uses_backslash_string_escapes(database_type: Option<DatabaseType>) -> bool {
+    matches!(
+        database_type,
+        Some(DatabaseType::Mysql | DatabaseType::ClickHouse | DatabaseType::Goldendb | DatabaseType::Spark)
+    )
+}
+
+fn sql_string_literal(database_type: Option<DatabaseType>, value: &str) -> String {
+    let escaped = value.replace('\'', "''");
+    if uses_backslash_string_escapes(database_type) {
+        format!("'{}'", escaped.replace('\\', "\\\\"))
+    } else {
+        format!("'{escaped}'")
+    }
 }
 
 fn like_pattern(term: &str) -> String {
@@ -248,6 +310,35 @@ fn text_cast_expression(database_type: Option<DatabaseType>, driver_profile: Opt
     }
 }
 
+/// Oracle 家族的 CLOB 列不能走 CAST AS VARCHAR2(4000)：内容超 4000 字符时直接抛
+/// ORA-22835（整表不可搜）。改用 DBMS_LOB.INSTR 全量搜索——不截断、不报错；
+/// LOWER(CLOB) 返回 CLOB，INSTR 对 CLOB 直接可用。DM8/OB Oracle 模式均提供 DBMS_LOB。
+/// INSTR 按字面子串匹配，与 LIKE '%term%' ESCAPE（通配符已被转义为字面量）语义一致。
+fn is_oracle_family_clob(database_type: Option<DatabaseType>, data_type: &str) -> bool {
+    matches!(database_type, Some(DatabaseType::Oracle | DatabaseType::OceanbaseOracle | DatabaseType::Dameng))
+        && data_type.to_ascii_lowercase().contains("clob")
+}
+
+fn text_search_condition(
+    database_type: Option<DatabaseType>,
+    driver_profile: Option<&str>,
+    column: &DatabaseSearchColumn,
+    identifier: &str,
+    term: &str,
+) -> String {
+    if is_oracle_family_clob(database_type, &column.data_type) {
+        return format!(
+            "DBMS_LOB.INSTR(LOWER({identifier}), {}) > 0",
+            sql_string_literal(database_type, &clean_term(term).to_ascii_lowercase())
+        );
+    }
+    format!(
+        "{} LIKE {} ESCAPE '~'",
+        text_cast_expression(database_type, driver_profile, identifier),
+        sql_string_literal(database_type, &like_pattern(term))
+    )
+}
+
 fn sql_value_literal(database_type: Option<DatabaseType>, column: &DatabaseSearchColumn, value: &Value) -> String {
     match value {
         Value::Null => "NULL".to_string(),
@@ -264,12 +355,12 @@ fn sql_value_literal(database_type: Option<DatabaseType>, column: &DatabaseSearc
                 return value.trim().to_string();
             }
             if database_type == Some(DatabaseType::SqlServer) {
-                format!("N{}", sql_string_literal(value))
+                format!("N{}", sql_string_literal(database_type, value))
             } else {
-                sql_string_literal(value)
+                sql_string_literal(database_type, value)
             }
         }
-        other => sql_string_literal(&other.to_string()),
+        other => sql_string_literal(database_type, &other.to_string()),
     }
 }
 
@@ -279,6 +370,69 @@ mod tests {
 
     fn col(name: &str, data_type: &str, is_primary_key: bool) -> DatabaseSearchColumn {
         DatabaseSearchColumn { name: name.to_string(), data_type: data_type.to_string(), is_primary_key }
+    }
+
+    /// #14604: Teradata rejects `LIMIT`; the row search caps with `TOP n` instead.
+    #[test]
+    fn teradata_search_uses_top_instead_of_limit() {
+        let query = build_database_search_sql(DatabaseSearchSqlOptions {
+            database_type: Some(DatabaseType::Teradata),
+            driver_profile: None,
+            schema: Some("DLWEB".to_string()),
+            table_name: "USERS".to_string(),
+            columns: vec![col("NAME", "varchar", false)],
+            term: "alice".to_string(),
+            limit: Some(20),
+        })
+        .unwrap();
+
+        assert!(query.sql.starts_with("SELECT TOP 20 * FROM"), "{}", query.sql);
+        assert!(!query.sql.to_uppercase().contains("LIMIT"), "{}", query.sql);
+    }
+
+    #[test]
+    fn oracle_family_clob_columns_use_dbms_lob_instr() {
+        let query = build_database_search_sql(DatabaseSearchSqlOptions {
+            database_type: Some(DatabaseType::Oracle),
+            driver_profile: None,
+            schema: Some("ZOEDM".to_string()),
+            table_name: "CLOSED_LOOP_VIEW_LOG".to_string(),
+            columns: vec![col("ID", "number", true), col("TITLE", "varchar2", false), col("CONTENT", "clob", false)],
+            term: "closed_loop".to_string(),
+            limit: Some(20),
+        })
+        .unwrap();
+
+        // CLOB 列走 DBMS_LOB.INSTR(全量、不抛 ORA-22835),varchar2 列保持 CAST+LIKE
+        assert!(query.sql.contains("DBMS_LOB.INSTR(LOWER(\"CONTENT\"), 'closed_loop') > 0"));
+        // LIKE 侧通配符照常转义(_ → ~_)
+        assert!(query.sql.contains("LOWER(CAST(\"TITLE\" AS VARCHAR2(4000))) LIKE '%closed~_loop%' ESCAPE '~'"));
+
+        // Dameng / OceanBase Oracle 同为 Oracle 家族
+        let dameng = build_database_search_sql(DatabaseSearchSqlOptions {
+            database_type: Some(DatabaseType::Dameng),
+            driver_profile: None,
+            schema: None,
+            table_name: "t".to_string(),
+            columns: vec![col("BODY", "clob", false)],
+            term: "x".to_string(),
+            limit: None,
+        })
+        .unwrap();
+        assert!(dameng.sql.contains("DBMS_LOB.INSTR(LOWER(\"BODY\"), 'x') > 0"));
+
+        // 其他方言的 clob/text 列不受影响,仍走 CAST+LIKE
+        let mysql = build_database_search_sql(DatabaseSearchSqlOptions {
+            database_type: Some(DatabaseType::Mysql),
+            driver_profile: None,
+            schema: None,
+            table_name: "t".to_string(),
+            columns: vec![col("body", "longtext", false)],
+            term: "x".to_string(),
+            limit: None,
+        })
+        .unwrap();
+        assert!(mysql.sql.contains("LIKE '%x%'"));
     }
 
     #[test]
@@ -401,5 +555,90 @@ mod tests {
         });
 
         assert_eq!(where_clause, "[id] = 42");
+    }
+
+    fn search_where(database_type: DatabaseType, term: &str) -> String {
+        build_table_search_conditions(Some(database_type), None, &[col("path", "varchar", false)], term)
+            .unwrap()
+            .where_clause
+    }
+
+    fn reopen_where(database_type: DatabaseType, key: &str) -> String {
+        build_search_result_where(SearchResultWhereOptions {
+            database_type: Some(database_type),
+            columns: vec![col("path", "varchar", true)],
+            result_columns: vec!["path".to_string()],
+            row: vec![Value::from(key)],
+            matched_columns: Vec::new(),
+        })
+    }
+
+    /// Backslash-escaping dialects (MySQL, GoldenDB, Spark, ClickHouse) read `\` as an
+    /// escape inside string literals, so `C:\temp` used to search for `c:<TAB>emp` and
+    /// `it\'s` left the literal unterminated; a trailing `\` swallowed the closing quote.
+    /// Engines with standard strings keep a single backslash.
+    #[test]
+    fn search_terms_escape_backslashes_for_backslash_escaping_dialects() {
+        let cases = [
+            (DatabaseType::Mysql, r"C:\temp", r"LOWER(CAST(`path` AS CHAR)) LIKE '%c:\\temp%' ESCAPE '~'"),
+            (DatabaseType::Mysql, r"C:\temp\", r"LOWER(CAST(`path` AS CHAR)) LIKE '%c:\\temp\\%' ESCAPE '~'"),
+            (DatabaseType::Mysql, r"it\'s", r"LOWER(CAST(`path` AS CHAR)) LIKE '%it\\''s%' ESCAPE '~'"),
+            (DatabaseType::Mysql, "a%b_c", "LOWER(CAST(`path` AS CHAR)) LIKE '%a~%b~_c%' ESCAPE '~'"),
+            (DatabaseType::Goldendb, r"C:\temp\", r"LOWER(CAST(`path` AS TEXT)) LIKE '%c:\\temp\\%' ESCAPE '~'"),
+            (DatabaseType::Spark, r"C:\temp\", r"LOWER(CAST(`path` AS TEXT)) LIKE '%c:\\temp\\%' ESCAPE '~'"),
+            (DatabaseType::ClickHouse, r"C:\temp", r"lower(toString(`path`)) LIKE '%c:\\temp%' ESCAPE '~'"),
+            (DatabaseType::ClickHouse, r"C:\temp\", r"lower(toString(`path`)) LIKE '%c:\\temp\\%' ESCAPE '~'"),
+            (DatabaseType::ClickHouse, r"it\'s", r"lower(toString(`path`)) LIKE '%it\\''s%' ESCAPE '~'"),
+            (DatabaseType::Postgres, r"C:\temp", r#"LOWER(CAST("path" AS TEXT)) LIKE '%c:\temp%' ESCAPE '~'"#),
+            (DatabaseType::Postgres, r"C:\temp\", r#"LOWER(CAST("path" AS TEXT)) LIKE '%c:\temp\%' ESCAPE '~'"#),
+            (DatabaseType::Postgres, r"it\'s", r#"LOWER(CAST("path" AS TEXT)) LIKE '%it\''s%' ESCAPE '~'"#),
+        ];
+        for (database_type, term, expected) in cases {
+            assert_eq!(search_where(database_type, term), expected, "{database_type:?} {term}");
+        }
+    }
+
+    /// Re-opening a hit must find the row whose key contains a backslash.
+    #[test]
+    fn result_row_keys_escape_backslashes_for_backslash_escaping_dialects() {
+        let cases = [
+            (DatabaseType::Mysql, r"C:\temp\new", r"`path` = 'C:\\temp\\new'"),
+            (DatabaseType::Mysql, r"C:\temp\", r"`path` = 'C:\\temp\\'"),
+            (DatabaseType::Mysql, r"it\'s", r"`path` = 'it\\''s'"),
+            (DatabaseType::Goldendb, r"C:\temp\", r"`path` = 'C:\\temp\\'"),
+            (DatabaseType::Spark, r"C:\temp\", r"`path` = 'C:\\temp\\'"),
+            (DatabaseType::ClickHouse, r"C:\temp\new", r"`path` = 'C:\\temp\\new'"),
+            (DatabaseType::ClickHouse, r"C:\temp\", r"`path` = 'C:\\temp\\'"),
+            (DatabaseType::Postgres, r"C:\temp\new", r#""path" = 'C:\temp\new'"#),
+            (DatabaseType::Postgres, r"C:\temp\", r#""path" = 'C:\temp\'"#),
+            (DatabaseType::SqlServer, r"C:\temp\new", r"[path] = N'C:\temp\new'"),
+        ];
+        for (database_type, key, expected) in cases {
+            assert_eq!(reopen_where(database_type, key), expected, "{database_type:?} {key}");
+        }
+    }
+
+    #[test]
+    fn clickhouse_float32_and_bfloat16_search_wrap_predicate_literals() {
+        let columns = vec![
+            col("code", "Float32", true),
+            col("weight", "Nullable(BFloat16)", false),
+            col("ratio", "Float64", false),
+        ];
+        let conditions =
+            build_table_search_conditions(Some(DatabaseType::ClickHouse), None, &columns, "0.000001").unwrap();
+        assert_eq!(
+            conditions.where_clause,
+            "`code` = toFloat32(0.000001) OR `weight` = toBFloat16(0.000001) OR `ratio` = 0.000001"
+        );
+
+        let reopen = build_search_result_where(SearchResultWhereOptions {
+            database_type: Some(DatabaseType::ClickHouse),
+            columns,
+            result_columns: vec!["code".to_string(), "weight".to_string(), "ratio".to_string()],
+            row: vec![Value::String("0.000001".to_string()), Value::String("0.1".to_string()), Value::from(0.5)],
+            matched_columns: vec!["code".to_string()],
+        });
+        assert_eq!(reopen, "`code` = toFloat32(0.000001)");
     }
 }

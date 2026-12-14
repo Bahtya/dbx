@@ -3,7 +3,7 @@
 import { createApp, defineComponent, h, nextTick, type App } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
-import type { TableImportProgress, TableImportRequest, TableImportSummary } from "@/lib/backend/api";
+import type { TableImportPreview, TableImportProgress, TableImportRequest, TableImportSummary } from "@/lib/backend/api";
 
 const mocks = vi.hoisted(() => ({
   ensureConnected: vi.fn().mockResolvedValue(undefined),
@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
     { name: "id", data_type: "INTEGER", nullable: false, is_primary_key: true },
     { name: "name", data_type: "TEXT", nullable: true, is_primary_key: false },
   ]),
+  listIndexes: vi.fn().mockResolvedValue([]),
   listDataTypes: vi.fn().mockResolvedValue(["INTEGER", "TEXT"]),
   previewTableImportFile: vi.fn().mockResolvedValue({
     fileName: "rows.xlsx",
@@ -38,6 +39,7 @@ vi.mock("@/stores/connectionStore", () => ({
       if (id === "connection-1") return { id, name: "SQLite", db_type: "sqlite" };
       if (id === "postgres-1") return { id, name: "PostgreSQL", db_type: "postgres" };
       if (id === "sqlserver-1") return { id, name: "SQL Server", db_type: "sqlserver" };
+      if (id === "doris-1") return { id, name: "Doris", db_type: "doris" };
       return undefined;
     },
     ensureConnected: mocks.ensureConnected,
@@ -54,6 +56,7 @@ vi.mock("@/lib/backend/api", () => ({
   listSchemas: mocks.listSchemas,
   listTables: mocks.listTables,
   getColumns: mocks.getColumns,
+  listIndexes: mocks.listIndexes,
   listDataTypes: mocks.listDataTypes,
   previewTableImportFile: mocks.previewTableImportFile,
   releaseTableImportSource: mocks.releaseTableImportSource,
@@ -259,7 +262,17 @@ beforeEach(() => {
     { name: "name", data_type: "TEXT", nullable: true, is_primary_key: false },
   ]);
   mocks.listDataTypes.mockClear();
-  mocks.previewTableImportFile.mockClear();
+  mocks.previewTableImportFile.mockReset().mockResolvedValue({
+    fileName: "rows.xlsx",
+    filePath: "/tmp/rows.xlsx",
+    fileType: "excel",
+    sizeBytes: 24,
+    columns: ["id", "name"],
+    rows: [[1, "Alice"]],
+    totalRows: 1,
+    sourceFingerprint: "rows-xlsx",
+    sheets: ["Data"],
+  });
   mocks.importTableFile.mockReset().mockImplementation(async (request, onProgress) => {
     onProgress({ importId: request.importId, status: "done", rowsImported: 1, totalRows: 1, elapsedMs: 1 });
     return { importId: request.importId, rowsImported: 1, totalRows: 1, elapsedMs: 1 };
@@ -469,6 +482,175 @@ describe("TableImportDialog existing targets", () => {
     expect(document.body.textContent).toContain("requires primary-key metadata");
   });
 
+  it("recognizes Doris unique-key columns as primary keys for update-existing", async () => {
+    mocks.getColumns.mockResolvedValueOnce([
+      { name: "id", data_type: "BIGINT", nullable: false, is_primary_key: false, is_unique: true },
+      { name: "name", data_type: "VARCHAR", nullable: true, is_primary_key: false, is_unique: false },
+    ]);
+    i18n.global.locale.value = "en";
+    await mountDialog({ connectionId: "doris-1", database: "analytics" });
+    await selectWorkbook();
+    buttonContaining("Existing table")?.click();
+    await flushAsyncUpdates();
+    await selectExistingTarget("existing_target");
+    await vi.waitFor(() => expect(buttonContaining("Next")?.disabled).toBe(false));
+
+    const policySelect = document.body.querySelector<HTMLSelectElement>('[data-testid="table-import-conflict-policy"]');
+    expect(policySelect).toBeTruthy();
+    const updateOption = policySelect?.querySelector<HTMLOptionElement>('option[value="updateExisting"]');
+    await vi.waitFor(() => expect(updateOption?.disabled, document.body.textContent || "").toBe(false));
+    if (policySelect) {
+      policySelect.value = "updateExisting";
+      policySelect.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    await flushAsyncUpdates();
+
+    buttonContaining("Next")?.click();
+    await flushAsyncUpdates();
+    buttonContaining("Next")?.click();
+    await flushAsyncUpdates();
+    buttonContaining("Start Import")?.click();
+    await flushAsyncUpdates();
+
+    expect(mocks.importTableFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connectionId: "doris-1",
+        conflictPolicy: "updateExisting",
+        skipDuplicateRows: false,
+      }),
+      expect.any(Function),
+    );
+  });
+
+  it("recognizes Doris multi-column composite unique keys from indexes for update-existing", async () => {
+    mocks.getColumns.mockResolvedValueOnce([
+      { name: "id", data_type: "BIGINT", nullable: true, is_primary_key: false, is_unique: false },
+      { name: "data_type", data_type: "VARCHAR", nullable: true, is_primary_key: false, is_unique: false },
+      { name: "name", data_type: "VARCHAR", nullable: true, is_primary_key: false, is_unique: false },
+    ]);
+    mocks.listIndexes.mockResolvedValueOnce([
+      {
+        name: "UNIQUE KEY",
+        columns: ["id", "data_type"],
+        is_unique: true,
+        is_primary: false,
+        index_type: "UNIQUE KEY",
+      },
+    ]);
+    mocks.previewTableImportFile.mockResolvedValue({
+      fileName: "multi.xlsx",
+      filePath: "/tmp/multi.xlsx",
+      fileType: "excel",
+      sizeBytes: 24,
+      columns: ["id", "data_type", "name"],
+      rows: [[1, "user", "Alice"]],
+      totalRows: 1,
+      sourceFingerprint: "multi-xlsx",
+      sheets: ["Data"],
+    });
+    i18n.global.locale.value = "en";
+    await mountDialog({ connectionId: "doris-1", database: "analytics" });
+    await selectWorkbook();
+    await vi.waitFor(() => expect(mocks.previewTableImportFile.mock.calls.at(-1)?.[1]).toMatchObject({ parseOptions: { sheetName: "Data" } }));
+    await flushAsyncUpdates();
+    buttonContaining("Existing table")?.click();
+    await flushAsyncUpdates();
+    await selectExistingTarget("existing_target");
+    await vi.waitFor(() => expect(buttonContaining("Next")?.disabled).toBe(false));
+
+    const policySelect = document.body.querySelector<HTMLSelectElement>('[data-testid="table-import-conflict-policy"]');
+    expect(policySelect).toBeTruthy();
+    const updateOption = policySelect?.querySelector<HTMLOptionElement>('option[value="updateExisting"]');
+    await vi.waitFor(() => expect(updateOption?.disabled, document.body.textContent || "").toBe(false));
+    if (policySelect) {
+      policySelect.value = "updateExisting";
+      policySelect.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    await flushAsyncUpdates();
+
+    buttonContaining("Next")?.click();
+    await flushAsyncUpdates();
+    buttonContaining("Next")?.click();
+    await flushAsyncUpdates();
+    buttonContaining("Start Import")?.click();
+    await flushAsyncUpdates();
+
+    expect(mocks.importTableFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connectionId: "doris-1",
+        conflictPolicy: "updateExisting",
+        skipDuplicateRows: false,
+      }),
+      expect.any(Function),
+    );
+  });
+
+  it("allows selecting update-existing on options step when target has keys even if preview columns are initially unmapped, and guards mapping step", async () => {
+    mocks.previewTableImportFile.mockResolvedValue({
+      fileName: "unmapped.xlsx",
+      filePath: "/tmp/unmapped.xlsx",
+      fileType: "excel",
+      sizeBytes: 24,
+      columns: ["other_code", "name"],
+      rows: [[1, "Alice"]],
+      totalRows: 1,
+      sourceFingerprint: "unmapped-xlsx",
+      sheets: ["Data"],
+    });
+    i18n.global.locale.value = "en";
+    await mountDialog({ connectionId: "doris-1", database: "analytics" });
+    await selectWorkbook();
+    await vi.waitFor(() => expect(mocks.previewTableImportFile.mock.calls.at(-1)?.[1]).toMatchObject({ parseOptions: { sheetName: "Data" } }));
+    await flushAsyncUpdates();
+    buttonContaining("Existing table")?.click();
+    await flushAsyncUpdates();
+    await selectExistingTarget("existing_target");
+    await vi.waitFor(() => expect(buttonContaining("Next")?.disabled).toBe(false));
+
+    const policySelect = document.body.querySelector<HTMLSelectElement>('[data-testid="table-import-conflict-policy"]');
+    expect(policySelect).toBeTruthy();
+    const updateOption = policySelect?.querySelector<HTMLOptionElement>('option[value="updateExisting"]');
+    // On options step, the option is enabled because target table has unique/primary key
+    expect(updateOption?.disabled).toBe(false);
+    if (policySelect) {
+      policySelect.value = "updateExisting";
+      policySelect.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    await flushAsyncUpdates();
+
+    buttonContaining("Next")?.click();
+    await flushAsyncUpdates();
+
+    // Now in mapping step: column mapping hasn't mapped the primary key yet,
+    // so error is displayed and proceeding is guarded
+    expect(document.body.textContent).toContain("Map every primary-key column to update conflicts. Missing: id");
+    expect(buttonContaining("Next")?.disabled).toBe(true);
+
+    // Map other_code -> id
+    const mappings = Array.from(document.body.querySelectorAll<HTMLSelectElement>("select"));
+    if (mappings[0]) {
+      mappings[0].value = "id";
+      mappings[0].dispatchEvent(new Event("change", { bubbles: true }));
+    }
+    await flushAsyncUpdates();
+
+    // Now mapping is valid, so Next becomes enabled
+    expect(buttonContaining("Next")?.disabled).toBe(false);
+    buttonContaining("Next")?.click();
+    await flushAsyncUpdates();
+    buttonContaining("Start Import")?.click();
+    await flushAsyncUpdates();
+
+    expect(mocks.importTableFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connectionId: "doris-1",
+        conflictPolicy: "updateExisting",
+        skipDuplicateRows: false,
+      }),
+      expect.any(Function),
+    );
+  });
+
   it("allows selecting target schema on schema-aware databases and reloads tables", async () => {
     i18n.global.locale.value = "en";
     await mountDialog({ connectionId: "sqlserver-1", database: "mydb" });
@@ -622,5 +804,318 @@ describe("TableImportDialog existing targets", () => {
     await flushAsyncUpdates();
     const nameSelects = [...document.body.querySelectorAll<HTMLSelectElement>("select")];
     expect(nameSelects.map((s) => s.value)).toEqual(["__skip__", "__skip__"]);
+  });
+
+  it("saves the column mapping as a template, reapplies it after a reset and deletes it (#11290)", async () => {
+    i18n.global.locale.value = "en";
+    localStorage.removeItem("dbx-table-import-mapping-templates");
+    mocks.previewTableImportFile.mockResolvedValue({
+      fileName: "unmatched.csv",
+      filePath: "/tmp/unmatched.csv",
+      fileType: "csv",
+      sizeBytes: 24,
+      columns: ["col_1", "col_2"],
+      rows: [["1", "Alice"]],
+      totalRows: 1,
+      sourceFingerprint: "unmatched",
+    });
+
+    await mountDialog({ prefillTable: "existing_target" });
+    await selectWorkbook("unmatched.csv");
+    await vi.waitFor(() => expect(buttonContaining("Next")?.disabled).toBe(false));
+    buttonContaining("Next")?.click();
+    await flushAsyncUpdates();
+
+    const mappingValues = () => [...document.body.querySelectorAll<HTMLSelectElement>("select:not([data-action='apply-template'])")].map((select) => select.value);
+    expect(mappingValues()).toEqual(["id", "name"]);
+    expect(document.body.querySelector("select[data-action='apply-template']")).toBeNull();
+
+    document.body.querySelector<HTMLButtonElement>('button[data-action="save-template"]')!.click();
+    await flushAsyncUpdates();
+    const nameInput = document.body.querySelector<HTMLInputElement>("[data-template-save-form] input")!;
+    nameInput.value = "Customers";
+    nameInput.dispatchEvent(new Event("input", { bubbles: true }));
+    await flushAsyncUpdates();
+    [...document.body.querySelectorAll<HTMLButtonElement>("[data-template-save-form] button")].find((button) => button.textContent?.trim() === "Save")!.click();
+    await flushAsyncUpdates();
+    expect(JSON.parse(localStorage.getItem("dbx-table-import-mapping-templates")!)).toEqual([{ name: "Customers", mapping: { col_1: "id", col_2: "name" } }]);
+
+    document.body.querySelector<HTMLButtonElement>('button[data-action="skip-all"]')!.click();
+    await flushAsyncUpdates();
+    expect(mappingValues()).toEqual(["__skip__", "__skip__"]);
+
+    const templateSelect = document.body.querySelector<HTMLSelectElement>("select[data-action='apply-template']")!;
+    templateSelect.value = "Customers";
+    templateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    await flushAsyncUpdates();
+    expect(mappingValues()).toEqual(["id", "name"]);
+
+    document.body.querySelector<HTMLButtonElement>('button[data-action="delete-template"]')!.click();
+    await flushAsyncUpdates();
+    expect(JSON.parse(localStorage.getItem("dbx-table-import-mapping-templates")!)).toEqual([]);
+    expect(document.body.querySelector("select[data-action='apply-template']")).toBeNull();
+  });
+
+  it("renders strikethrough on skipped column header and preview cells in mapping step", async () => {
+    i18n.global.locale.value = "en";
+    mocks.previewTableImportFile.mockResolvedValueOnce({
+      fileName: "preview_strikethrough.csv",
+      filePath: "/tmp/preview_strikethrough.csv",
+      fileType: "csv",
+      sizeBytes: 30,
+      columns: ["id", "name"],
+      rows: [
+        ["101", "Alice"],
+        ["102", "Bob"],
+      ],
+      totalRows: 2,
+      sourceFingerprint: "preview_strikethrough",
+    });
+
+    await mountDialog({ prefillTable: "existing_target" });
+    await selectWorkbook("preview_strikethrough.csv");
+    await vi.waitFor(() => expect(buttonContaining("Next")?.disabled).toBe(false));
+
+    buttonContaining("Next")?.click();
+    await flushAsyncUpdates();
+
+    const getHeaderSpans = () => [...document.body.querySelectorAll<HTMLElement>("thead th span")];
+    const getRowCells = (rowIdx: number) => [...document.body.querySelectorAll<HTMLElement>(`tbody tr:nth-child(${rowIdx}) td span`)];
+
+    // Initially both columns match "id" and "name"
+    expect(getHeaderSpans()).toHaveLength(2);
+    expect(getHeaderSpans()[0].classList.contains("line-through")).toBe(false);
+    expect(getHeaderSpans()[1].classList.contains("line-through")).toBe(false);
+    expect(getRowCells(1)[0].classList.contains("line-through")).toBe(false);
+    expect(getRowCells(1)[1].classList.contains("line-through")).toBe(false);
+
+    // Skip the second column ("name")
+    const selects = [...document.body.querySelectorAll<HTMLSelectElement>("select")];
+    expect(selects).toHaveLength(2);
+    selects[1].value = "__skip__";
+    selects[1].dispatchEvent(new Event("change"));
+    await flushAsyncUpdates();
+
+    // Column 0 is still active, Column 1 has strikethrough
+    expect(getHeaderSpans()[0].classList.contains("line-through")).toBe(false);
+    expect(getHeaderSpans()[1].classList.contains("line-through")).toBe(true);
+    expect(getRowCells(1)[0].classList.contains("line-through")).toBe(false);
+    expect(getRowCells(1)[1].classList.contains("line-through")).toBe(true);
+    expect(getRowCells(2)[0].classList.contains("line-through")).toBe(false);
+    expect(getRowCells(2)[1].classList.contains("line-through")).toBe(true);
+
+    // Click "Skip all"
+    const skipAllBtn = document.body.querySelector<HTMLButtonElement>('button[data-action="skip-all"]');
+    expect(skipAllBtn).toBeTruthy();
+    skipAllBtn?.click();
+    await flushAsyncUpdates();
+
+    // Both columns now have strikethrough
+    expect(getHeaderSpans()[0].classList.contains("line-through")).toBe(true);
+    expect(getHeaderSpans()[1].classList.contains("line-through")).toBe(true);
+    expect(getRowCells(1)[0].classList.contains("line-through")).toBe(true);
+    expect(getRowCells(1)[1].classList.contains("line-through")).toBe(true);
+
+    // Re-map by position
+    const mapByPositionBtn = document.body.querySelector<HTMLButtonElement>('button[data-action="map-by-position"]');
+    mapByPositionBtn?.click();
+    await flushAsyncUpdates();
+
+    // Neither column has strikethrough
+    expect(getHeaderSpans()[0].classList.contains("line-through")).toBe(false);
+    expect(getHeaderSpans()[1].classList.contains("line-through")).toBe(false);
+    expect(getRowCells(1)[0].classList.contains("line-through")).toBe(false);
+    expect(getRowCells(1)[1].classList.contains("line-through")).toBe(false);
+  });
+
+  it("allows adding generated column and auto-generating required unmapped columns", async () => {
+    i18n.global.locale.value = "en";
+    mocks.getColumns.mockResolvedValueOnce([
+      { name: "id", data_type: "INTEGER", is_nullable: false, is_primary_key: true },
+      { name: "name", data_type: "TEXT", is_nullable: true, is_primary_key: false },
+    ]);
+    mocks.previewTableImportFile.mockResolvedValueOnce({
+      fileName: "users_no_id.csv",
+      filePath: "/tmp/users_no_id.csv",
+      fileType: "csv",
+      sizeBytes: 20,
+      columns: ["name"],
+      rows: [["Alice"]],
+      totalRows: 1,
+      sourceFingerprint: "users_no_id",
+    });
+
+    await mountDialog({ prefillTable: "existing_target" });
+    await selectWorkbook("users_no_id.csv");
+    await vi.waitFor(() => expect(buttonContaining("Next")?.disabled).toBe(false));
+
+    buttonContaining("Next")?.click();
+    await flushAsyncUpdates();
+
+    // In mapping step: "id" is a required unmapped column.
+    // The required unmapped warning and "Auto-generate Required Columns" button should be visible.
+    const autoGenBtn = document.body.querySelector<HTMLButtonElement>('button[data-action="auto-generate-required"]');
+    expect(autoGenBtn).toBeTruthy();
+
+    // Click auto-generate
+    autoGenBtn?.click();
+    await flushAsyncUpdates();
+
+    // Warning should disappear
+    expect(document.body.querySelector('button[data-action="auto-generate-required"]')).toBeNull();
+
+    // Next button should be enabled
+    expect(buttonContaining("Next")?.disabled).toBe(false);
+
+    // Click Next to review
+    buttonContaining("Next")?.click();
+    await flushAsyncUpdates();
+
+    // Click Start Import
+    const startBtn = buttonContaining("Start Import");
+    expect(startBtn?.disabled).toBe(false);
+    startBtn?.click();
+    await flushAsyncUpdates();
+
+    expect(mocks.importTableFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mappings: [expect.objectContaining({ sourceColumn: "name", targetColumn: "name" }), expect.objectContaining({ sourceColumn: "", targetColumn: "id", generator: expect.any(String) })],
+      }),
+      expect.any(Function),
+    );
+  });
+});
+
+describe("TableImportDialog preview requests (#15047)", () => {
+  function delimitedPreview() {
+    return {
+      fileName: "rows.csv",
+      filePath: "/tmp/rows.csv",
+      fileType: "csv" as const,
+      sizeBytes: 24,
+      columns: ["id", "name"],
+      rows: [[1, "Alice"]],
+      totalRows: 1,
+      sourceFingerprint: "rows-csv",
+    };
+  }
+
+  async function selectFile(file: File) {
+    const fileInput = document.body.querySelector<HTMLInputElement>('input[type="file"]');
+    expect(fileInput).toBeTruthy();
+    Object.defineProperty(fileInput, "files", {
+      configurable: true,
+      value: [file],
+    });
+    fileInput?.dispatchEvent(new Event("change", { bubbles: true }));
+    await flushAsyncUpdates();
+  }
+
+  it("shares one backend parse between identical in-flight previews", async () => {
+    i18n.global.locale.value = "en";
+    await mountDialog({ prefillTable: "existing_target" });
+
+    let releasePreview: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => {
+      releasePreview = resolve;
+    });
+    mocks.previewTableImportFile.mockReset().mockImplementation(async () => {
+      await gate;
+      return delimitedPreview();
+    });
+
+    const file = new File(["rows"], "rows.csv");
+    await selectFile(file);
+    // A second trigger while the first parse is still running must not start another parse:
+    // the previous 4x concurrent full-file parses in #15047 came from exactly this overlap.
+    await selectFile(file);
+    expect(mocks.previewTableImportFile).toHaveBeenCalledTimes(1);
+
+    releasePreview?.();
+    await flushAsyncUpdates();
+    expect(mocks.previewTableImportFile).toHaveBeenCalledTimes(1);
+
+    // Once the request settles, previewing the same selection again parses again.
+    await selectFile(file);
+    expect(mocks.previewTableImportFile).toHaveBeenCalledTimes(2);
+  });
+
+  it("imports the latest upload when overlapping Files have identical metadata", async () => {
+    i18n.global.locale.value = "en";
+    await mountDialog({ prefillTable: "existing_target" });
+    const metadata = { lastModified: 1_700_000_000_000 };
+    const first = new File(["id,name\n1,Alice\n"], "rows.csv", metadata);
+    const second = new File(["id,name\n2,Blair\n"], "rows.csv", metadata);
+    expect(second.size).toBe(first.size);
+    const firstResponse = Promise.withResolvers<TableImportPreview>();
+    const secondResponse = Promise.withResolvers<TableImportPreview>();
+    mocks.previewTableImportFile.mockReset().mockReturnValueOnce(firstResponse.promise).mockReturnValueOnce(secondResponse.promise);
+    await selectFile(first);
+    await selectFile(second);
+    expect(mocks.previewTableImportFile.mock.calls.map(([source]) => source)).toEqual([first, second]);
+
+    secondResponse.resolve({ ...delimitedPreview(), rows: [[2, "Blair"]], filePath: "/tmp/second.csv", sourceRef: "second-upload", sourceFingerprint: "second-fingerprint" });
+    await flushAsyncUpdates();
+    firstResponse.resolve({ ...delimitedPreview(), rows: [[1, "Alice"]], filePath: "/tmp/first.csv", sourceRef: "first-upload" });
+    await flushAsyncUpdates();
+    for (let step = 0; step < 2; step++) {
+      const next = buttonContaining("Next");
+      expect(next?.disabled).toBe(false);
+      next!.click();
+      await flushAsyncUpdates();
+    }
+    buttonContaining("Start Import")?.click();
+    await vi.waitFor(() => expect(mocks.importTableFile).toHaveBeenCalledWith(expect.objectContaining({ filePath: "/tmp/second.csv", sourceRef: "second-upload", preparedSource: expect.objectContaining({ fingerprint: "second-fingerprint", rows: [[2, "Blair"]] }) }), expect.any(Function)));
+  });
+
+  it("uses SQL rows beyond the visible preview for the new table type and request", async () => {
+    i18n.global.locale.value = "en";
+    const rows = Array.from({ length: 50 }, (_, index) => [index + 1, index + 1]);
+    mocks.previewTableImportFile.mockReset().mockResolvedValue({
+      ...delimitedPreview(),
+      fileName: "sample.sql",
+      filePath: "/tmp/sample.sql",
+      fileType: "sql",
+      rows,
+      totalRows: 51,
+      totalRowsExact: true,
+      additionalInferenceRows: [[51, "late text"]],
+    });
+    await mountDialog();
+    await selectFile(new File(["INSERT INTO sample (id, name) VALUES (1, 1)"], "sample.sql"));
+    for (let step = 0; step < 2; step++) {
+      const next = buttonContaining("Next");
+      expect(next?.disabled).toBe(false);
+      next!.click();
+      await flushAsyncUpdates();
+    }
+    buttonContaining("Start Import")?.click();
+    await vi.waitFor(() =>
+      expect(mocks.importTableFile).toHaveBeenCalledWith(
+        expect.objectContaining({ createTable: true, mappings: expect.arrayContaining([expect.objectContaining({ sourceColumn: "name", targetDataType: "TEXT" })]), preparedSource: expect.objectContaining({ rows: [...rows, [51, "late text"]] }) }),
+        expect.any(Function),
+      ),
+    );
+  });
+
+  it("keeps parsing separately for different sources", async () => {
+    i18n.global.locale.value = "en";
+    await mountDialog({ prefillTable: "existing_target" });
+
+    let releasePreview: (() => void) | null = null;
+    const gate = new Promise<void>((resolve) => {
+      releasePreview = resolve;
+    });
+    mocks.previewTableImportFile.mockReset().mockImplementation(async () => {
+      await gate;
+      return delimitedPreview();
+    });
+
+    await selectFile(new File(["rows"], "rows.csv"));
+    await selectFile(new File(["other rows"], "other.csv"));
+    expect(mocks.previewTableImportFile).toHaveBeenCalledTimes(2);
+
+    releasePreview?.();
+    await flushAsyncUpdates();
   });
 });

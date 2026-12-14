@@ -30,9 +30,10 @@ describe("Thai locale", () => {
   it("registers Thai detection and the language menu option", () => {
     expect(normalizeLocale("th")).toBe("th");
     expect(localeFromLanguageTag("th_TH")).toBe("th");
-    expect(detectLocaleFromLanguages(["fr-FR", "th-TH"])).toBe("th");
-    expect(detectLocaleFromLanguages(["fr-FR"])).toBe("en");
-    expect(LOCALE_OPTIONS).toContainEqual({ value: "th", flag: "🇹🇭", label: "ภาษาไทย" });
+    expect(detectLocaleFromLanguages(["de-DE", "th-TH"])).toBe("th");
+    expect(detectLocaleFromLanguages(["de-DE"])).toBe("en");
+    expect(detectLocaleFromLanguages(["fr-FR"])).toBe("fr");
+    expect(LOCALE_OPTIONS).toContainEqual(expect.objectContaining({ value: "th", flag: "🇹🇭", label: "ภาษาไทย" }));
   });
 
   it("compiles and interpolates Thai through Vue I18n", () => {

@@ -1,6 +1,6 @@
 use super::column_format::has_dameng_identity;
 use super::dialect::{capabilities_for, StructureDialect};
-use super::indexes::has_existing_index_change;
+use super::indexes::{has_existing_index_change, has_existing_index_change_for_database};
 use super::types::{EditableStructureColumn, TableStructureSqlOptions};
 use super::util::{clean, normalize_default, original_default};
 use crate::models::connection::DatabaseType;
@@ -39,6 +39,61 @@ pub(super) fn validate_concurrent_index_scope(options: &TableStructureSqlOptions
     errors
 }
 
+pub(super) fn validate_spark_partition_renames(options: &TableStructureSqlOptions) -> Vec<String> {
+    if options.database_type != Some(DatabaseType::Spark) {
+        return Vec::new();
+    }
+    let original_columns = options.columns.iter().filter_map(|column| column.original.as_ref());
+    let mut errors = Vec::new();
+    for column in options.columns.iter().filter(|column| !column.marked_for_drop) {
+        let Some(original) = &column.original else { continue };
+        let renamed_to = column.name.trim();
+        if renamed_to == original.name {
+            continue;
+        }
+        // Read the original metadata even when the same draft edits or drops the
+        // partition column. A second ALTER would leave an inconsistent table if it failed.
+        let original_reference = original_columns
+            .clone()
+            .find(|partition| {
+                [partition.extra.as_deref(), partition.comment.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|rule| spark_partition_references(rule, &original.name, None))
+            })
+            .map(|partition| partition.name.as_str());
+        let reference = original_reference.or_else(|| {
+            options
+                .columns
+                .iter()
+                .filter(|partition| !partition.marked_for_drop)
+                .find(|partition| {
+                    spark_partition_references(partition.comment.trim(), &original.name, Some(renamed_to))
+                })
+                .map(|partition| partition.name.trim())
+        });
+        if let Some(partition) = reference {
+            errors.push(format!(
+                "Cannot rename Spark/Paimon column \"{}\": partition rule for \"{}\" still references it. Use an explicit migration.",
+                original.name, partition
+            ));
+        }
+    }
+    errors
+}
+
+fn spark_partition_references(rule: &str, source: &str, renamed_to: Option<&str>) -> bool {
+    // A draft rule may already use the exact new spelling of a case-only rename.
+    let references_source = |column: &str| column.eq_ignore_ascii_case(source) && Some(column) != renamed_to;
+    if let Some((mode, column)) = rule.strip_prefix("dbx:time-partition:").and_then(|rule| rule.split_once(':')) {
+        return matches!(mode, "day" | "month" | "year") && references_source(column);
+    }
+    rule.strip_prefix("dbx:range-partition:")
+        .or_else(|| rule.strip_prefix("dbx:group-partition:"))
+        .and_then(|rule| serde_json::from_str::<(String, serde_json::Value)>(rule).ok())
+        .is_some_and(|(column, _)| references_source(&column))
+}
+
 pub fn validate_draft(options: &TableStructureSqlOptions) -> Vec<String> {
     let mut warnings = Vec::new();
     let active_columns: Vec<_> = options.columns.iter().filter(|column| !column.marked_for_drop).collect();
@@ -46,11 +101,10 @@ pub fn validate_draft(options: &TableStructureSqlOptions) -> Vec<String> {
     validate_dameng_identity(options, &active_columns, &mut warnings);
     validate_mysql_literal_defaults(options, &active_columns, &mut warnings);
     validate_gin_opclass_warnings(options, &mut warnings);
-    for index in options
-        .indexes
-        .iter()
-        .filter(|index| !index.marked_for_drop && (index.original.is_none() || has_existing_index_change(index)))
-    {
+    for index in options.indexes.iter().filter(|index| {
+        !index.marked_for_drop
+            && (index.original.is_none() || has_existing_index_change_for_database(index, options.database_type))
+    }) {
         if clean(&index.name).is_empty() {
             warnings.push("Index name cannot be empty.".to_string());
         }

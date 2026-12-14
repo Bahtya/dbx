@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { goAgents, integrationCases, rustGroups } from "./ci-config.mjs";
+import { goAgents, integrationCases, rustAgents, rustGroups } from "./ci-config.mjs";
 import { cargoMetadata, changedPaths, planCi } from "./ci-plan.mjs";
 import { rustCommand } from "./ci-rust.mjs";
 import { gateFailures } from "./ci-gate.mjs";
@@ -143,6 +143,7 @@ test("old Win7 Rust paths remain candidates through the dependency graph", () =>
 test("Win7 infrastructure changes remain candidates outside the Cargo graph", () => {
   for (const file of [
     ".github/scripts/assert-win7-pe-compat.ps1",
+    ".github/scripts/assert-windows-stack-reserve.ps1",
     ".github/scripts/assert-webview2-win7-loader.ps1",
     ".github/scripts/assert-win7-installer-content.ps1",
     ".github/scripts/assert-webview2-win7-runtime.ps1",
@@ -171,6 +172,14 @@ test("Win7 infrastructure changes remain candidates outside the Cargo graph", ()
     assert.equal(result.windows_win7_candidate, true, file);
     assert.equal(result.windows_standard, true, file);
     assert.equal(result.windows_win7_bundle, true, file);
+  }
+});
+
+test("Windows stack test changes run the standard Windows checks", () => {
+  for (const file of [".github/scripts/assert-windows-stack-reserve.test.ps1", ".github/scripts/test-windows-stack-reserve.ps1"]) {
+    const result = plan([file]);
+    assert.equal(result.windows_standard, true, file);
+    assert.equal(result.windows_win7_bundle, false, file);
   }
 });
 
@@ -233,13 +242,27 @@ test("code generation and test-only dependencies participate in impact analysis"
   assert.ok(plan(["crates/dbx-formats/src/lib.rs"], { metadata: fixture }).affected_packages.includes("dbx-types"));
 });
 
-for (const file of ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml", "vendor/wry/src/lib.rs", "crates/dbx-sql/Cargo.toml", ".github/workflows/ci.yml", ".github/scripts/ci-plan.mjs", ".github/scripts/ci-gate.test.mjs"]) {
+for (const file of [
+  "Cargo.toml",
+  "Cargo.lock",
+  ".cargo/config.toml",
+  "rust-toolchain.toml",
+  "vendor/wry/src/lib.rs",
+  "crates/dbx-sql/Cargo.toml",
+  ".github/workflows/ci.yml",
+  ".github/scripts/ci-plan.mjs",
+  ".github/scripts/ci-gate.test.mjs",
+  ".github/scripts/ci-gradle.py",
+  ".github/scripts/ci-gradle.init.gradle",
+  ".github/scripts/ci-install-system-deps.py",
+  ".github/scripts/ci-install-mold.sh",
+]) {
   test(`shared input ${file} retains full workspace and Agent coverage`, () => {
     const result = plan([file]);
     assert.deepEqual(groups(result), ["workspace"]);
     assert.equal(result.rust_full, true);
     assert.equal(result.agent_go.include.length, goAgents.length);
-    assert.equal(result.agent_rust.include.length, 2);
+    assert.equal(result.agent_rust.include.length, rustAgents.length);
     assert.equal(result.agent_integration.include.length, 16);
     assert.equal(result.agent_java, true);
     assert.equal(result.duckdb_windows, true);
@@ -266,7 +289,7 @@ test("unrelated docs skip Rust and Agents without inventing a matrix row", () =>
   assert.deepEqual(result.rust_matrix, { include: [] });
 });
 
-for (const driver of ["duckdb", "tdengine", ...goAgents.map((entry) => entry.driver)]) {
+for (const driver of [...rustAgents, ...goAgents.map((entry) => entry.driver)]) {
   test(`native ${driver} changes only select their Agent tests and live cases`, () => {
     const result = plan([`agents/drivers/${driver}/source`], { agentsChanged: true });
     assert.equal(result.rust, false);

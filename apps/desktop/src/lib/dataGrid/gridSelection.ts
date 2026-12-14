@@ -29,6 +29,13 @@ export interface SelectionSummary {
   /** Exact decimal text, so integers beyond 2^53 and DECIMAL scales survive. */
   sum: string;
   average: string | null;
+  median: string | null;
+  /** Smallest participating numeric value as exact decimal text (#13286). */
+  min: string | null;
+  /** Largest participating numeric value as exact decimal text (#13286). */
+  max: string | null;
+  /** Distinct participating numeric values, compared by exact decimal text (#13286). */
+  distinctCount: number;
 }
 
 export interface SelectionSummaryOptions {
@@ -184,9 +191,20 @@ function rescaleDecimal(value: ExactDecimal, scale: number): bigint {
   return value.scale === scale ? value.coefficient : value.coefficient * 10n ** BigInt(scale - value.scale);
 }
 
+/** Compares two exact decimals by rescaling to the finer of the two scales. */
+function compareExactDecimal(left: ExactDecimal, right: ExactDecimal): number {
+  const scale = Math.max(left.scale, right.scale);
+  const a = rescaleDecimal(left, scale);
+  const b = rescaleDecimal(right, scale);
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /** Adds a cell to an exact running total; `resolved` is the number the cell counts as. */
 export function addExactSelectionValue(sum: ExactDecimal, value: GridCellValue, resolved: number): ExactDecimal {
-  const exact = exactSelectionValue(value, resolved);
+  return addExactDecimal(sum, exactSelectionValue(value, resolved));
+}
+
+function addExactDecimal(sum: ExactDecimal, exact: ExactDecimal): ExactDecimal {
   const scale = Math.max(sum.scale, exact.scale);
   return { coefficient: rescaleDecimal(sum, scale) + rescaleDecimal(exact, scale), scale };
 }
@@ -212,18 +230,30 @@ export function exactDecimalText(value: ExactDecimal): string {
 
 export function summarizeSelection(selection: SelectionData, options: SelectionSummaryOptions = {}): SelectionSummary {
   const numericValue = options.numericValue ?? plainSelectionNumericValue;
-  let numericCount = 0;
+  const numericValues: ExactDecimal[] = [];
   let sum: ExactDecimal = { coefficient: 0n, scale: 0 };
+  const distinctValues = new Set<string>();
 
   for (const row of selection.rows) {
     for (const value of row) {
       const resolved = numericValue(value);
       if (resolved === undefined || !Number.isFinite(resolved)) continue;
-      numericCount += 1;
-      sum = addExactSelectionValue(sum, value, resolved);
+      const exact = exactSelectionValue(value, resolved);
+      sum = addExactDecimal(sum, exact);
+      numericValues.push(exact);
+      distinctValues.add(exactDecimalText(exact));
     }
   }
 
+  numericValues.sort(compareExactDecimal);
+  const numericCount = numericValues.length;
+  const middle = Math.floor(numericCount / 2);
+  let median = numericValues[middle];
+  if (numericCount > 0 && numericCount % 2 === 0) {
+    const pairSum = addExactDecimal(numericValues[middle - 1], median);
+    // Dividing by two adds at most one decimal place.
+    median = { coefficient: pairSum.coefficient * 5n, scale: pairSum.scale + 1 };
+  }
   const averageScale = Math.max(sum.scale + SELECTION_AVERAGE_EXTRA_SCALE, SELECTION_AVERAGE_MIN_SCALE);
   const average = numericCount > 0 ? exactDecimalText({ coefficient: divideRoundHalfAwayFromZero(rescaleDecimal(sum, averageScale), BigInt(numericCount)), scale: averageScale }) : null;
 
@@ -233,6 +263,10 @@ export function summarizeSelection(selection: SelectionData, options: SelectionS
     numericCount,
     sum: exactDecimalText(sum),
     average,
+    median: median ? exactDecimalText(median) : null,
+    min: numericCount ? exactDecimalText(numericValues[0]) : null,
+    max: numericCount ? exactDecimalText(numericValues[numericCount - 1]) : null,
+    distinctCount: distinctValues.size,
   };
 }
 
@@ -243,6 +277,10 @@ export function createPendingSelectionSummary(cellCount: number, rowCount: numbe
     numericCount: 0,
     sum: "0",
     average: null,
+    median: null,
+    min: null,
+    max: null,
+    distinctCount: 0,
   };
 }
 

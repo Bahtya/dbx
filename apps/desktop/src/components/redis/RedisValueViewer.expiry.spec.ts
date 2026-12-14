@@ -173,13 +173,14 @@ const testI18nMessages = {
       ttlHour: "{count}h",
       ttlMinute: "{count}m",
       ttlSecond: "{count}s",
+      downloadValue: "Download full value",
       largeStringPreviewHint: "Only {loaded} of {total} is loaded. Preview is read-only.",
       largeStringPreviewActionUnavailable: "Unavailable for large-value previews",
     },
   },
 };
 
-function mountViewer(onDeleted: (keyRaw: string) => void, onLoaded = vi.fn()) {
+function mountViewer(onDeleted: (keyRaw: string) => void, onLoaded = vi.fn(), previewLimitKiB = ref(64)) {
   const host = document.createElement("div");
   document.body.append(host);
   const app = createApp(
@@ -193,6 +194,7 @@ function mountViewer(onDeleted: (keyRaw: string) => void, onLoaded = vi.fn()) {
             keyRaw: "key",
             onDeleted,
             onLoaded,
+            previewLimitKiB: previewLimitKiB.value,
           });
       },
     }),
@@ -288,6 +290,31 @@ async function setStringDraft(value: string) {
 }
 
 describe("RedisValueViewer expiry saving", () => {
+  it("loads the configured preview size and refreshes when the limit changes", async () => {
+    const limit = ref(256);
+    mocks.redisGetValue.mockResolvedValue(stringValue());
+    mountViewer(vi.fn(), vi.fn(), limit);
+    await settle();
+    expect(mocks.redisGetValue).toHaveBeenLastCalledWith("connection", 0, "key", 256 * 1024);
+    limit.value = 1024;
+    await settle();
+    expect(mocks.redisGetValue).toHaveBeenLastCalledWith("connection", 0, "key", 1024 * 1024);
+    expect(document.querySelector("textarea")?.readOnly).toBe(false);
+  });
+
+  it("preserves unsaved edits when the preview limit changes", async () => {
+    const limit = ref(64);
+    mocks.redisGetValue.mockResolvedValue(stringValue());
+    mountViewer(vi.fn(), vi.fn(), limit);
+    await settle();
+    await setStringDraft("unsaved draft");
+    const calls = mocks.redisGetValue.mock.calls.length;
+    limit.value = 256;
+    await settle();
+    expect(mocks.redisGetValue).toHaveBeenCalledTimes(calls);
+    expect(document.querySelector("textarea")?.value).toBe("unsaved draft");
+  });
+
   it("renders a large String as a bounded read-only preview", async () => {
     mocks.redisGetValue.mockResolvedValueOnce(largeStringValue());
 
@@ -300,6 +327,34 @@ describe("RedisValueViewer expiry saving", () => {
     expect(document.querySelector<HTMLButtonElement>("[aria-label='redis.copyInsertStatement']")?.disabled).toBe(true);
     const gzip = Array.from(document.querySelectorAll<HTMLButtonElement>("button")).find((button) => button.textContent?.trim() === "GZip");
     expect(gzip?.disabled).toBe(true);
+  });
+
+  it.each(["string", "bitmap"] as const)("offers the full download for a truncated %s instead of exporting its preview", async (kind) => {
+    const preview = largeStringValue();
+    mocks.redisGetValue.mockResolvedValueOnce({ ...preview, redis_type: kind, data: { ...preview.data, kind } });
+    mountViewer(vi.fn());
+    await settle();
+
+    const fullDownload = document.querySelector<HTMLButtonElement>("[data-redis-large-string-preview] button[aria-label='Download full value']");
+    expect(fullDownload?.disabled).toBe(false);
+    expect(document.querySelector("[data-redis-export-open]")).toBeNull();
+    expect(document.querySelector("[data-redis-export-apply]")).toBeNull();
+  });
+
+  it("closes an open export dialog when the value becomes a truncated preview", async () => {
+    const limit = ref(256);
+    mocks.redisGetValue.mockResolvedValueOnce(stringValue()).mockResolvedValueOnce(largeStringValue());
+    mountViewer(vi.fn(), vi.fn(), limit);
+    await settle();
+
+    document.querySelector<HTMLButtonElement>("[data-redis-export-open]")!.click();
+    await settle();
+    expect(document.querySelector<HTMLButtonElement>("[data-redis-export-apply]")?.disabled).toBe(false);
+
+    limit.value = 64;
+    await settle();
+    expect(document.querySelector("[data-redis-large-string-preview]")).not.toBeNull();
+    expect(document.querySelector("[data-redis-export-apply]")).toBeNull();
   });
 
   it("opens member UTF-8 editing from blank space without hijacking text double-clicks", async () => {
@@ -373,6 +428,30 @@ describe("RedisValueViewer expiry saving", () => {
       .click();
     await settle();
     expect(document.querySelector<HTMLElement>("[data-redis-member-detail]")?.textContent).toContain("second");
+
+    await vi.advanceTimersByTimeAsync(3000);
+    await settle();
+    expect(mocks.redisGetValue).toHaveBeenCalledOnce();
+
+    document.querySelector<HTMLButtonElement>("[data-slot='dialog-close']")!.click();
+    await settle();
+    await vi.advanceTimersByTimeAsync(1000);
+    await settle();
+
+    expect(mocks.redisGetValue).toHaveBeenCalledTimes(2);
+  });
+
+  it("pauses automatic value polling while the export dialog is open", async () => {
+    vi.useFakeTimers();
+    localStorage.setItem("dbx-redis-auto-refresh-enabled-v2", "true");
+    localStorage.setItem("dbx-redis-auto-refresh-interval-seconds-v2", "1");
+    mocks.redisGetValue.mockResolvedValue(stringValue("dmFsdWU=", 60));
+
+    mountViewer(vi.fn());
+    await settle();
+    document.querySelector<HTMLButtonElement>("[data-redis-export-open]")!.click();
+    await settle();
+    expect(document.querySelector("[data-redis-export-apply]")).not.toBeNull();
 
     await vi.advanceTimersByTimeAsync(3000);
     await settle();

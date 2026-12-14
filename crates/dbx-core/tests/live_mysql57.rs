@@ -478,6 +478,7 @@ async fn live_mysql_query_result_export_xlsx_streams_single_query_without_duplic
         execution_id: Some(format!("live-mysql-query-export-{suffix}")),
         date_time_format: None,
         csv_quote_mode: Default::default(),
+        csv_without_bom: false,
         null_literal: String::new(),
         export_table_name: None,
         export_schema: None,
@@ -486,6 +487,7 @@ async fn live_mysql_query_result_export_xlsx_streams_single_query_without_duplic
         export_column_extras: None,
         column_comments: None,
         header_comment_rows: false,
+        bigint_as_text: false,
         auto_filter: None,
         identifier_quote: None,
         numeric_column_right_align: false,
@@ -577,6 +579,7 @@ async fn live_mysql_csv_temporal_export_round_trip_preserves_dbx_force_text_valu
         execution_id: Some(format!("live-mysql-issue-8803-{suffix}")),
         date_time_format: None,
         csv_quote_mode: Default::default(),
+        csv_without_bom: false,
         null_literal: String::new(),
         export_table_name: None,
         export_schema: None,
@@ -585,6 +588,7 @@ async fn live_mysql_csv_temporal_export_round_trip_preserves_dbx_force_text_valu
         export_column_extras: None,
         column_comments: None,
         header_comment_rows: false,
+        bigint_as_text: false,
         auto_filter: None,
         identifier_quote: None,
         numeric_column_right_align: false,
@@ -602,6 +606,7 @@ async fn live_mysql_csv_temporal_export_round_trip_preserves_dbx_force_text_valu
             source_column: column.clone(),
             target_column: column.clone(),
             target_data_type: None,
+            generator: None,
         })
         .collect::<Vec<_>>();
     let batch = build_import_insert_batch_from_rows(
@@ -700,6 +705,7 @@ async fn live_mysql_xlsx_export_can_outlive_query_timeout_while_rows_keep_arrivi
         execution_id: Some(format!("live-mysql-query-export-timeout-{suffix}")),
         date_time_format: None,
         csv_quote_mode: Default::default(),
+        csv_without_bom: false,
         null_literal: String::new(),
         export_table_name: None,
         export_schema: None,
@@ -708,6 +714,7 @@ async fn live_mysql_xlsx_export_can_outlive_query_timeout_while_rows_keep_arrivi
         export_column_extras: None,
         column_comments: None,
         header_comment_rows: false,
+        bigint_as_text: false,
         auto_filter: None,
         identifier_quote: None,
         numeric_column_right_align: false,
@@ -955,7 +962,9 @@ async fn live_mysql_query_cancel_kills_running_sleep() {
     });
 
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    dbx_core::db::mysql::kill_query_with_opts(kill_opts, connection_id).await.unwrap();
+    dbx_core::db::mysql::kill_query_with_opts(kill_opts, connection_id, dbx_core::db::connection_timeout())
+        .await
+        .unwrap();
 
     let started = std::time::Instant::now();
     let result = query.await.unwrap();
@@ -1377,6 +1386,9 @@ INSERT INTO install_check (id) VALUES (1), (2);
         part_cooldown_ms: 0,
         skip_relational_constraints: false,
         failure_log_enabled: true,
+        resolve_includes: false,
+        mysql_disable_autocommit: false,
+        encoding: Default::default(),
     };
 
     let _ = execute_sql_statement(
@@ -1468,6 +1480,9 @@ INSERT INTO children (parent_id) VALUES (LAST_INSERT_ID());
         part_cooldown_ms: 0,
         skip_relational_constraints: false,
         failure_log_enabled: true,
+        resolve_includes: false,
+        mysql_disable_autocommit: false,
+        encoding: Default::default(),
     };
 
     let _ = execute_sql_statement(
@@ -1543,6 +1558,9 @@ async fn live_sql_file_import_preserves_raw_mysql_binary_literal_bytes() {
         part_cooldown_ms: 0,
         skip_relational_constraints: false,
         failure_log_enabled: true,
+        resolve_includes: false,
+        mysql_disable_autocommit: false,
+        encoding: Default::default(),
     };
 
     tokio::fs::write(&request.file_path, script).await.unwrap();
@@ -1579,4 +1597,91 @@ async fn live_sql_file_import_preserves_raw_mysql_binary_literal_bytes() {
     result.expect("binary SQL file import should succeed");
     let verify = verify.expect("verify imported binary bytes");
     assert_eq!(verify.rows, vec![vec![serde_json::json!("ACED0005")]]);
+}
+
+#[tokio::test]
+#[ignore = "requires DBX_LIVE_SQL_FILE_MYSQL_* with permission to create a scratch database"]
+async fn live_sql_file_mysql_disable_autocommit() {
+    use dbx_core::sql::SqlFileStatus;
+
+    let config = live_mysql_sql_file_config("sql-file-disable-autocommit");
+    let (state, storage_path) = app_state_with_config(config.clone()).await;
+    let database = format!("dbx_autocommit_{}", uuid::Uuid::new_v4().simple());
+    execute_sql_statement(&state, &config.id, "", &format!("CREATE DATABASE `{database}`"), None, None).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restore.sql");
+    let mut request: SqlFileRequest = serde_json::from_value(serde_json::json!({
+        "executionId": "file-autocommit",
+        "connectionId": config.id,
+        "database": database,
+        "filePath": path,
+        "mysqlDisableAutocommit": true,
+        "continueOnError": false
+    }))
+    .unwrap();
+
+    let insert = |id: u32| format!("INSERT INTO t VALUES ({id}, @@session.autocommit);");
+    let cases = [
+        (
+            format!("CREATE TABLE t(id INT PRIMARY KEY, autocommit_setting INT) ENGINE=InnoDB; {}", insert(1)),
+            false,
+            false,
+            true,
+            SqlFileStatus::Done,
+            vec![(1, 0)],
+        ),
+        (
+            format!("{} CREATE TABLE commits_prefix(id INT); {} {}", insert(2), insert(3), insert(1)),
+            false,
+            false,
+            true,
+            SqlFileStatus::Error,
+            vec![(1, 0), (2, 0)],
+        ),
+        (format!("{} {}", insert(3), insert(4)), false, true, true, SqlFileStatus::Cancelled, vec![(1, 0), (2, 0)]),
+        (
+            format!("{} {} {}", insert(5), insert(1), insert(6)),
+            true,
+            false,
+            true,
+            SqlFileStatus::Done,
+            vec![(1, 0), (2, 0), (5, 0), (6, 0)],
+        ),
+        (insert(7), false, false, false, SqlFileStatus::Done, vec![(1, 0), (2, 0), (5, 0), (6, 0), (7, 1)]),
+    ];
+    for (script, continue_on_error, cancel, disable_autocommit, expected_status, expected_rows) in cases {
+        std::fs::write(&path, script).unwrap();
+        request.mysql_disable_autocommit = disable_autocommit;
+        request.continue_on_error = continue_on_error;
+        let token = CancellationToken::new();
+        let mut status = None;
+        let result = execute_sql_file_path(&state, &request, &path, token.clone(), Instant::now(), |event| {
+            if cancel && event.status == SqlFileStatus::StatementDone {
+                token.cancel();
+            }
+            status = Some(event.status);
+        })
+        .await;
+        assert_eq!(result.is_err(), expected_status == SqlFileStatus::Error, "{result:?}");
+        assert_eq!(status, Some(expected_status));
+        let rows = execute_sql_statement(
+            &state,
+            &config.id,
+            &database,
+            "SELECT id, autocommit_setting, @@session.autocommit FROM t ORDER BY id",
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .rows;
+        let actual: Vec<Vec<_>> = rows.iter().map(|row| row.iter().map(json_cell_text).collect()).collect();
+        let expected: Vec<_> = expected_rows
+            .into_iter()
+            .map(|(id, autocommit)| vec![id.to_string(), autocommit.to_string(), "1".into()])
+            .collect();
+        assert_eq!(actual, expected);
+    }
+    execute_sql_statement(&state, &config.id, "", &format!("DROP DATABASE `{database}`"), None, None).await.unwrap();
+    let _ = std::fs::remove_file(storage_path);
 }

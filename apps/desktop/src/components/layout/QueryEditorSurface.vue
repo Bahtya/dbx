@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, onActivated, onDeactivated, provide, ref } from "vue";
+import { QUERY_SEARCH_EDITOR_ACTIVE } from "@/composables/useQuerySearchScope";
 import ContentArea from "./ContentArea.vue";
 import { createContentSurfaceEventForwarders } from "@/lib/tabs/contentSurfaceEvents";
 import type { ContentAreaSurfaceEmits, ContentAreaSurfaceProps, QueryEditorSurfaceHandle, StatementRange } from "./querySurfaces";
@@ -11,20 +12,24 @@ const emit = defineEmits<ContentAreaSurfaceEmits>();
 const surfaceProps = computed<ContentAreaSurfaceProps>(() => ({
   activeTab: props.activeTab,
   activeConnection: props.activeConnection,
-  executableSql: props.executableSql,
+  hasExecutableSql: props.hasExecutableSql,
   activeOutputView: props.activeOutputView,
   formatSqlRequest: props.formatSqlRequest,
   compressSqlRequest: props.compressSqlRequest,
   keywordCaseRequest: props.keywordCaseRequest,
-  selectedSql: props.selectedSql,
-  cursorPos: props.cursorPos,
   blockDangerousRedisCommands: props.blockDangerousRedisCommands,
 }));
 const contentEmits = createContentSurfaceEventForwarders(emit);
 const bindings = computed(() => ({ ...surfaceProps.value, ...contentEmits }));
 const contentAreaRef = ref<InstanceType<typeof ContentArea> | null>(null);
+// The async editor may finish mounting while this cached surface is inactive.
+const searchEditorActive = ref(false);
+provide(QUERY_SEARCH_EDITOR_ACTIVE, searchEditorActive);
+onActivated(() => (searchEditorActive.value = true));
+onDeactivated(() => (searchEditorActive.value = false));
 
 defineExpose<QueryEditorSurfaceHandle>({
+  focusSqlEditor: () => contentAreaRef.value?.focusSqlEditor() ?? false,
   focusSearch: (target: Element | null = null) => contentAreaRef.value?.focusSearch(target) ?? false,
   focusWhere: () => contentAreaRef.value?.focusWhere() ?? false,
   openGoToColumn: () => contentAreaRef.value?.openGoToColumn() ?? false,
@@ -34,6 +39,7 @@ defineExpose<QueryEditorSurfaceHandle>({
   refreshQueryEditorCompletionCache: () => contentAreaRef.value?.refreshQueryEditorCompletionCache() ?? false,
   handleModRTarget: (target: Element) => contentAreaRef.value?.handleModRTarget(target) ?? false,
   requestQueryEditorExecute: () => contentAreaRef.value?.requestQueryEditorExecute() ?? false,
+  requestQueryEditorExecuteAll: () => contentAreaRef.value?.requestQueryEditorExecuteAll() ?? false,
   captureQueryEditorExecutionSnapshot: () => contentAreaRef.value?.captureQueryEditorExecutionSnapshot(),
   requestQueryEditorExecuteInNewResultTab: () => contentAreaRef.value?.requestQueryEditorExecuteInNewResultTab() ?? false,
   requestQueryEditorPreviewChanges: (stackSql?: string) => Promise.resolve(contentAreaRef.value?.requestQueryEditorPreviewChanges(stackSql) ?? false),
@@ -49,6 +55,7 @@ defineExpose<QueryEditorSurfaceHandle>({
   focusStatementRange: (range: StatementRange | null) => contentAreaRef.value?.focusStatementRange(range) ?? false,
   focusErrorPosition: (offset: number) => contentAreaRef.value?.focusErrorPosition(offset) ?? false,
   foldAll: () => contentAreaRef.value?.foldAll() ?? false,
+  toggleLineComment: () => contentAreaRef.value?.toggleLineComment() ?? false,
   unfoldAll: () => contentAreaRef.value?.unfoldAll() ?? false,
 });
 </script>

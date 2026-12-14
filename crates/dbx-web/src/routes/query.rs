@@ -15,6 +15,8 @@ use dbx_core::query_cancel::RunningTaskMetadata;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecuteQueryRequest {
+    #[serde(default)]
+    pub defer_lobs: bool,
     pub connection_id: String,
     pub database: String,
     pub sql: String,
@@ -36,17 +38,22 @@ pub struct ExecuteQueryRequest {
     pub use_transaction: Option<bool>,
     pub continue_on_error: Option<bool>,
     pub execution_mode: Option<dbx_core::query::QueryExecutionMode>,
+    pub type_recovery: Option<dbx_core::storage::TypeRecoveryContext>,
     /// MySQL auto-commit tabs: keep a transaction the user opened explicitly
     /// (`BEGIN` / `START TRANSACTION`) open across executions until COMMIT /
     /// ROLLBACK. Defaults to the historical cleanup when omitted.
     #[serde(default)]
     pub preserve_explicit_transaction: bool,
+    #[serde(default)]
+    pub report_compilation_errors: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CancelRequest {
     pub execution_id: String,
+    pub cancel: Option<bool>,
+    pub type_recovery: Option<dbx_core::storage::TypeExecutionBinding>,
 }
 
 const CONDITIONAL_UPDATE_CANCEL_WAIT: Duration = Duration::from_secs(10);
@@ -106,6 +113,7 @@ pub struct FindStatementAtCursorRequest {
     pub sql: String,
     pub cursor_pos: usize,
     pub database_type: Option<dbx_core::models::connection::DatabaseType>,
+    pub syntax_dialect: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -154,6 +162,18 @@ pub struct BuildDatabaseStructureSearchSqlRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BuildDatabaseSearchColumnsSqlRequest {
+    pub options: dbx_core::database_search_columns_sql::DatabaseSearchColumnsSqlOptions,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildDatabaseSearchProbeSqlRequest {
+    pub options: dbx_core::database_search_probe_sql::DatabaseSearchProbeSqlOptions,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SupportsDatabaseStructureSearchRequest {
     pub database_type: Option<dbx_core::models::connection::DatabaseType>,
     pub driver_profile: Option<String>,
@@ -178,6 +198,12 @@ pub struct BuildRenameDatabaseSqlRequest {
     pub old_name: String,
     pub new_name: String,
     pub terminate_connections: bool,
+    pub identifier_quote: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct BuildMysqlRenameDatabaseSqlRequest {
+    pub options: dbx_core::db_admin_sql::MysqlRenameDatabaseSqlOptions,
 }
 
 #[derive(Deserialize)]
@@ -280,6 +306,12 @@ pub struct ValidateOracleExecutableObjectSourceRequest {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PrepareOracleTriggerSqlRequest {
+    pub input: dbx_core::object_source_sql::OracleTriggerSqlInput,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BuildRoutineRenameObjectSourceRequest {
     pub input: dbx_core::object_source_sql::RoutineRenameObjectSourceInput,
 }
@@ -318,6 +350,8 @@ pub struct BuildTableStructureSqlRequest {
     #[serde(default)]
     pub starrocks: Option<dbx_core::table_structure_sql::StarRocksAlterOptions>,
     pub options: dbx_core::table_structure_sql::TableStructureSqlOptions,
+    #[serde(default)]
+    pub mysql_table_charset: Option<dbx_core::table_structure_sql::MysqlTableCharsetChange>,
     #[serde(default)]
     pub server_version: Option<String>,
     #[serde(default)]
@@ -463,6 +497,9 @@ pub async fn execute_query(
     headers: HeaderMap,
     Json(req): Json<ExecuteQueryRequest>,
 ) -> Result<Json<dbx_core::db::QueryResult>, AppError> {
+    if req.defer_lobs {
+        return Err(AppError::bad_request("Deferred LOB results require the multi-result query endpoint"));
+    }
     let allow_database_switch = req.client_session_id.as_deref().is_some_and(|id| !id.trim().is_empty());
     let database = super::mcp_policy::ensure_sql(
         &state,
@@ -485,6 +522,51 @@ pub async fn execute_query(
 
     tracing::debug!(connection_id = %req.connection_id, "execute_query");
 
+    let options = dbx_core::query::QueryExecutionOptions {
+        max_rows: req.max_rows,
+        fetch_size: req.fetch_size,
+        page_size: req.page_size,
+        row_offset: req.row_offset,
+        max_result_bytes: req.max_result_bytes,
+        result_key_columns: req.result_key_columns,
+        table_data_preview: req.table_data_preview,
+        catalog: req.catalog,
+        result_session_id: req.result_session_id,
+        client_session_id: req.client_session_id,
+        timeout_secs: req.timeout_secs,
+        execution_id: Some(execution_id),
+        use_transaction: req.use_transaction,
+        execution_mode: req.execution_mode.unwrap_or_default(),
+        ..Default::default()
+    };
+
+    // A write with an explicit limit stops waiting at the deadline but is never
+    // cancelled: the caller could not tell whether the rows landed.
+    let decision =
+        dbx_core::query::connection_statement_timeout(&state.app, &req.connection_id, &req.sql, req.timeout_secs).await;
+    if let (Some(wait), false) = (decision.client_wait(), decision.cancels_on_timeout()) {
+        let detached = dbx_core::query::spawn_detached_statement(
+            state.app.clone(),
+            req.connection_id,
+            database,
+            req.sql,
+            req.schema,
+            Some(cancel_token),
+            options,
+            registered,
+            None,
+        );
+        return match tokio::time::timeout(wait, detached).await {
+            Ok(Ok(result)) => Ok(Json(result.map_err(|error| AppError::from(error.into_backend_error()))?)),
+            Ok(Err(_)) => Err(AppError::from(dbx_core::backend_error::BackendError::from_sql_detail(
+                "Statement task stopped unexpectedly",
+            ))),
+            Err(_) => Err(AppError::from(dbx_core::backend_error::BackendError::from_timeout_detail(
+                &dbx_core::query::detached_write_timeout_message(wait),
+            ))),
+        };
+    }
+
     let result = dbx_core::query::execute_sql_statement_with_options_typed(
         &state.app,
         &req.connection_id,
@@ -492,23 +574,7 @@ pub async fn execute_query(
         &req.sql,
         req.schema.as_deref(),
         Some(cancel_token),
-        dbx_core::query::QueryExecutionOptions {
-            max_rows: req.max_rows,
-            fetch_size: req.fetch_size,
-            page_size: req.page_size,
-            row_offset: req.row_offset,
-            max_result_bytes: req.max_result_bytes,
-            result_key_columns: req.result_key_columns,
-            table_data_preview: req.table_data_preview,
-            catalog: req.catalog,
-            result_session_id: req.result_session_id,
-            client_session_id: req.client_session_id,
-            timeout_secs: req.timeout_secs,
-            execution_id: Some(execution_id),
-            use_transaction: req.use_transaction,
-            execution_mode: req.execution_mode.unwrap_or_default(),
-            ..Default::default()
-        },
+        options,
     )
     .await;
 
@@ -523,6 +589,9 @@ pub async fn execute_conditional_update(
     headers: HeaderMap,
     Json(req): Json<ExecuteQueryRequest>,
 ) -> Result<Json<dbx_core::db::QueryResult>, AppError> {
+    if req.defer_lobs {
+        return Err(AppError::bad_request("Deferred LOB results require the multi-result query endpoint"));
+    }
     let allow_database_switch = req.client_session_id.as_deref().is_some_and(|id| !id.trim().is_empty());
     let database = super::mcp_policy::ensure_sql(
         &state,
@@ -535,6 +604,22 @@ pub async fn execute_conditional_update(
     .await?;
 
     let execution_id = req.execution_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let recovery = req.type_recovery.map(|context| dbx_core::storage::TypeExecutionBinding {
+        execution_id: execution_id.clone(),
+        context,
+        connection_id: req.connection_id.clone(),
+        database: database.clone(),
+        schema: req.schema.clone(),
+        sql: req.sql.clone(),
+    });
+    if let Some(binding) = &recovery {
+        state
+            .app
+            .storage
+            .claim_type_execution(binding)
+            .await
+            .map_err(|error| AppError::from(dbx_core::backend_error::BackendError::from_legacy_backend(&error)))?;
+    }
     let registered = state.app.running_queries.register_task_for_terminal_confirmation(
         execution_id.clone(),
         RunningTaskMetadata::query(req.connection_id.clone(), database.clone(), req.client_session_id.clone()),
@@ -576,8 +661,10 @@ pub async fn execute_conditional_update(
             },
         )
         .await;
-        let _ = result_tx.send(result);
-        drop(registered);
+        let result =
+            dbx_core::query_cancel::finish_conditional_update(registered, &app.storage, recovery.as_ref(), result)
+                .await;
+        let _ = result_tx.send(result.map_err(AppError::from));
     });
 
     let result = match response_timeout {
@@ -599,7 +686,7 @@ pub async fn execute_conditional_update(
             Err(_) => return Err(AppError::internal("Conditional update execution task stopped unexpectedly")),
         },
     };
-    result.map(Json).map_err(|error| AppError::from(error.into_backend_error()))
+    result.map(Json)
 }
 
 pub async fn execute_multi(
@@ -629,41 +716,61 @@ pub async fn execute_multi(
 
     tracing::debug!(connection_id = %req.connection_id, "execute_multi");
 
-    let core_started_at = std::time::Instant::now();
-    let result = dbx_core::query::execute_multi_core_with_options_for_client_typed(
-        &state.app,
-        &req.connection_id,
-        &database,
-        &req.sql,
-        req.schema.as_deref(),
-        Some(cancel_token),
-        dbx_core::query::QueryExecutionOptions {
-            max_rows: req.max_rows,
-            fetch_size: req.fetch_size,
-            page_size: req.page_size,
-            row_offset: req.row_offset,
-            max_result_bytes: req.max_result_bytes,
-            result_key_columns: req.result_key_columns,
-            table_data_preview: req.table_data_preview,
-            catalog: req.catalog,
-            result_session_id: req.result_session_id,
-            client_session_id: req.client_session_id,
-            timeout_secs: req.timeout_secs,
-            await_cancel_completion: false,
-            execution_id: Some(execution_id),
-            use_transaction: req.use_transaction,
-            continue_on_error: req.continue_on_error.unwrap_or(false),
-            execution_mode: req.execution_mode.unwrap_or_default(),
-            preserve_explicit_transaction: req.preserve_explicit_transaction,
-        },
-    )
-    .await;
-    let core_ms = core_started_at.elapsed().as_millis();
+    let deadline =
+        dbx_core::query::connection_statement_timeout(&state.app, &req.connection_id, &req.sql, req.timeout_secs).await;
+    let run = async move {
+        let core_started_at = std::time::Instant::now();
+        let result = dbx_core::query::execute_multi_core_with_options_for_client_typed(
+            &state.app,
+            &req.connection_id,
+            &database,
+            &req.sql,
+            req.schema.as_deref(),
+            Some(cancel_token),
+            dbx_core::query::QueryExecutionOptions {
+                defer_lobs: req.defer_lobs,
+                max_rows: req.max_rows,
+                fetch_size: req.fetch_size,
+                page_size: req.page_size,
+                row_offset: req.row_offset,
+                max_result_bytes: req.max_result_bytes,
+                result_key_columns: req.result_key_columns,
+                table_data_preview: req.table_data_preview,
+                catalog: req.catalog,
+                result_session_id: req.result_session_id,
+                client_session_id: req.client_session_id,
+                timeout_secs: req.timeout_secs,
+                await_cancel_completion: false,
+                execution_id: Some(execution_id),
+                use_transaction: req.use_transaction,
+                continue_on_error: req.continue_on_error.unwrap_or(false),
+                execution_mode: req.execution_mode.unwrap_or_default(),
+                preserve_explicit_transaction: req.preserve_explicit_transaction,
+                report_compilation_errors: req.report_compilation_errors,
+                // User statements always capture DBMS_OUTPUT and switch schema.
+                skip_server_output: false,
+            },
+        )
+        .await;
+        let core_ms = core_started_at.elapsed().as_millis();
 
-    registered.finish_with_late_cancel(&result, keep_timeout_reachable);
+        registered.finish_with_late_cancel(&result, keep_timeout_reachable);
 
-    let result = result.map_err(|error| AppError::from(error.into_backend_error()))?;
-    execute_multi_response(result, core_ms)
+        let result = result.map_err(|error| AppError::from(error.into_backend_error()))?;
+        execute_multi_response(result, core_ms)
+    };
+    match deadline {
+        dbx_core::query::StatementTimeout::Detach(wait) => {
+            // Dropping the join handle only stops waiting. The task owns the
+            // registration until the query and any transaction finish.
+            match tokio::time::timeout(wait, tokio::spawn(Box::pin(run))).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(AppError::from("Statement task stopped unexpectedly")),
+                Err(_) => Err(AppError::from(dbx_core::query::detached_write_timeout_message(wait))),
+            }
+        }
+        _ => Box::pin(run).await,
+    }
 }
 
 fn execute_multi_response(
@@ -740,9 +847,42 @@ pub async fn cancel_query(
 
 pub async fn cancel_conditional_update(
     State(state): State<Arc<WebState>>,
+    headers: HeaderMap,
     Json(req): Json<CancelRequest>,
-) -> Json<dbx_core::query_cancel::CancellationWaitResult> {
-    Json(state.app.running_queries.cancel_and_wait(&req.execution_id, CONDITIONAL_UPDATE_CANCEL_WAIT).await)
+) -> Result<Json<dbx_core::query_cancel::CancellationWaitResult>, AppError> {
+    if let Some(binding) = req.type_recovery {
+        if req.cancel != Some(false) || binding.execution_id != req.execution_id {
+            return Err(AppError::from(
+                "TYPE recovery observation requires the original execution ID and cancel=false",
+            ));
+        }
+        let database = super::mcp_policy::ensure_sql(
+            &state,
+            &headers,
+            &binding.connection_id,
+            &binding.database,
+            &binding.sql,
+            false,
+        )
+        .await?;
+        if database != binding.database {
+            return Err(AppError::from("TYPE recovery cannot switch the original database"));
+        }
+        return dbx_core::query_cancel::observe_type_execution(
+            &state.app.storage,
+            &state.app.running_queries,
+            &binding,
+            CONDITIONAL_UPDATE_CANCEL_WAIT,
+        )
+        .await
+        .map(Json)
+        .map_err(AppError::from);
+    }
+    Ok(Json(if req.cancel == Some(false) {
+        state.app.running_queries.wait_for_completion(&req.execution_id, CONDITIONAL_UPDATE_CANCEL_WAIT).await
+    } else {
+        state.app.running_queries.cancel_and_wait(&req.execution_id, CONDITIONAL_UPDATE_CANCEL_WAIT).await
+    }))
 }
 
 pub async fn read_large_value_chunk(
@@ -981,10 +1121,29 @@ pub async fn analyze_sql_references(
     dbx_core::sql_analysis::analyze_sql_references(&req.sql, req.dialect.as_deref()).map(Json).map_err(AppError::from)
 }
 
+pub async fn analyze_sql_syntax(
+    Json(req): Json<AnalyzeSqlReferencesRequest>,
+) -> Json<Vec<dbx_core::sql_syntax::SqlSyntaxDiagnostic>> {
+    Json(dbx_core::sql_syntax::analyze_sql_syntax(&req.sql, req.dialect.as_deref()))
+}
+
+pub async fn analyze_sql_editor(
+    Json(req): Json<AnalyzeSqlReferencesRequest>,
+) -> Json<dbx_core::sql_syntax::SqlEditorAnalysis> {
+    Json(dbx_core::sql_syntax::analyze_sql_editor(&req.sql, req.dialect.as_deref()))
+}
+
 pub async fn find_statement_at_cursor(Json(req): Json<FindStatementAtCursorRequest>) -> Json<String> {
     Json(
         req.database_type
-            .map(|db_type| dbx_core::sql::find_statement_at_cursor_for_database(&req.sql, req.cursor_pos, db_type))
+            .map(|db_type| {
+                dbx_core::sql::find_statement_at_cursor_for_database_with_syntax_dialect(
+                    &req.sql,
+                    req.cursor_pos,
+                    db_type,
+                    req.syntax_dialect.as_deref(),
+                )
+            })
             .unwrap_or_else(|| dbx_core::sql::find_statement_at_cursor(&req.sql, req.cursor_pos)),
     )
 }
@@ -1064,14 +1223,30 @@ pub async fn get_plugin_plan_capabilities(
     Ok(Json(capabilities))
 }
 
-/// Plugin Host API: read-only estimated plan acquisition. The request carries
-/// the original SQL only; the host generates and owns the EXPLAIN.
+/// Plugin Host & MCP API: read-only estimated plan acquisition. The request
+/// carries the original SQL only; the host generates and owns the EXPLAIN.
 pub async fn get_plugin_estimated_plan(
     State(state): State<Arc<WebState>>,
-    Json(request): Json<dbx_core::query::plugin_plan::PluginPlanRequest>,
+    headers: HeaderMap,
+    Json(mut request): Json<dbx_core::query::plugin_plan::PluginPlanRequest>,
 ) -> Result<Json<dbx_core::query::plugin_plan::PluginPlanResult>, AppError> {
-    let result =
-        dbx_core::query::plugin_plan::explain_estimated_plan(&state.app, request).await.map_err(AppError::from)?;
+    let result = if super::mcp_policy::is_mcp_request(&headers) {
+        let database = super::mcp_policy::ensure_sql(
+            &state,
+            &headers,
+            &request.connection_id,
+            request.database.as_deref().unwrap_or_default(),
+            &request.sql,
+            false,
+        )
+        .await?;
+        request.database = (!database.is_empty()).then_some(database);
+        dbx_core::query::plugin_plan::explain_estimated_plan_for_mcp(&state.app, request)
+            .await
+            .map_err(AppError::from)?
+    } else {
+        dbx_core::query::plugin_plan::explain_estimated_plan(&state.app, request).await.map_err(AppError::from)?
+    };
     Ok(Json(result))
 }
 
@@ -1154,6 +1329,18 @@ pub async fn build_database_structure_search_sql(
     Json(dbx_core::database_structure_search_sql::build_database_structure_search_sql(req.options))
 }
 
+pub async fn build_database_search_columns_sql(
+    Json(req): Json<BuildDatabaseSearchColumnsSqlRequest>,
+) -> Json<Option<dbx_core::database_search_columns_sql::DatabaseSearchColumnsSql>> {
+    Json(dbx_core::database_search_columns_sql::build_database_search_columns_sql(req.options))
+}
+
+pub async fn build_database_search_probe_sql(
+    Json(req): Json<BuildDatabaseSearchProbeSqlRequest>,
+) -> Json<Option<dbx_core::database_search_probe_sql::DatabaseSearchProbeSql>> {
+    Json(dbx_core::database_search_probe_sql::build_database_search_probe_sql(req.options))
+}
+
 pub async fn supports_database_structure_search(Json(req): Json<SupportsDatabaseStructureSearchRequest>) -> Json<bool> {
     Json(dbx_core::database_structure_search_sql::supports_database_structure_search(
         req.database_type,
@@ -1177,6 +1364,7 @@ pub async fn build_rename_database_sql(
         &req.old_name,
         &req.new_name,
         req.terminate_connections,
+        req.identifier_quote.as_deref(),
     )
     .map(Json)
     .map_err(AppError::from)
@@ -1188,6 +1376,12 @@ pub async fn build_rename_database_preflight_sql(
     dbx_core::db_admin_sql::build_rename_database_preflight_sql(req.database_type, &req.database_name)
         .map(Json)
         .map_err(AppError::from)
+}
+
+pub async fn build_mysql_rename_database_sql(
+    Json(req): Json<BuildMysqlRenameDatabaseSqlRequest>,
+) -> Result<Json<dbx_core::db_admin_sql::MysqlRenameDatabaseStatements>, AppError> {
+    dbx_core::db_admin_sql::build_mysql_rename_database_sql(req.options).map(Json).map_err(AppError::from)
 }
 
 pub async fn build_create_database_sql(
@@ -1271,12 +1465,30 @@ pub async fn build_executable_object_source_statements(
     dbx_core::object_source_sql::build_executable_object_source_statements(req.input).map(Json).map_err(AppError::from)
 }
 
+pub async fn build_new_object_source_statements(
+    Json(req): Json<BuildExecutableObjectSourceRequest>,
+) -> Result<Json<dbx_core::object_source_sql::NewObjectSourceStatements>, AppError> {
+    dbx_core::object_source_sql::build_new_object_source_statements(req.input).map(Json).map_err(AppError::from)
+}
+
+pub async fn build_oracle_type_management_sql(
+    Json(input): Json<dbx_core::db::OracleTypeManagementSqlInput>,
+) -> Result<Json<dbx_core::db::OracleTypeManagementSqlResult>, AppError> {
+    dbx_core::schema::build_oracle_type_management_sql(input).map(Json).map_err(AppError::from)
+}
+
 pub async fn validate_oracle_executable_object_source(
     Json(req): Json<ValidateOracleExecutableObjectSourceRequest>,
 ) -> Result<Json<()>, AppError> {
     dbx_core::object_source_sql::validate_oracle_executable_object_source(req.input)
         .map(|()| Json(()))
         .map_err(AppError::from)
+}
+
+pub async fn prepare_oracle_trigger_sql(
+    Json(req): Json<PrepareOracleTriggerSqlRequest>,
+) -> Result<Json<dbx_core::object_source_sql::PreparedOracleTriggerSql>, AppError> {
+    dbx_core::object_source_sql::prepare_oracle_trigger_sql(req.input).map(Json).map_err(AppError::from)
 }
 
 pub async fn fingerprint_oracle_routine_object_source(
@@ -1293,6 +1505,12 @@ pub async fn build_executable_object_source_sql(
 
 pub async fn build_editable_object_source(Json(req): Json<BuildExecutableObjectSourceRequest>) -> Json<String> {
     Json(dbx_core::object_source_sql::build_editable_object_source(req.input))
+}
+
+pub async fn build_oracle_object_export_sql(
+    Json(req): Json<BuildExecutableObjectSourceRequest>,
+) -> Result<Json<String>, AppError> {
+    dbx_core::object_source_sql::build_oracle_object_export_sql(req.input).map(Json).map_err(AppError::from)
 }
 
 pub async fn build_routine_rename_object_source_statements(
@@ -1337,8 +1555,16 @@ pub async fn review_oracle_view_rename_source(
 
 pub async fn build_table_structure_change_sql(
     Json(req): Json<BuildTableStructureSqlRequest>,
-) -> Json<dbx_core::table_structure_sql::TableStructureSqlResult> {
-    Json(dbx_core::table_structure_sql::build_table_structure_change_sql_with_context(req.options, req.starrocks))
+) -> Json<dbx_core::table_structure_sql::TableStructureSqlPlan> {
+    let mysql_table_charset = req
+        .mysql_table_charset
+        .map(|change| dbx_core::table_structure_sql::build_mysql_table_charset_change_sql(&req.options, change));
+    let mut result = dbx_core::table_structure_sql::build_table_structure_change_sql_plan(req.options, req.starrocks);
+    if let Some(extra) = mysql_table_charset {
+        result.sql.statements.extend(extra.statements);
+        result.sql.warnings.extend(extra.warnings);
+    }
+    Json(result)
 }
 
 pub async fn build_table_owner_change_sql(
@@ -1392,8 +1618,8 @@ pub async fn apply_sqlite_table_structure_change(
 
 pub async fn build_create_table_sql(
     Json(req): Json<BuildTableStructureSqlRequest>,
-) -> Json<dbx_core::table_structure_sql::TableStructureSqlResult> {
-    Json(dbx_core::table_structure_sql::build_create_table_sql_with_dialect_options(
+) -> Json<dbx_core::table_structure_sql::TableStructureSqlPlan> {
+    Json(dbx_core::table_structure_sql::build_create_table_sql_plan_with_dialect_options(
         req.options,
         req.server_version.as_deref(),
         req.dialect_options.unwrap_or_default(),
@@ -1574,6 +1800,101 @@ mod tests {
         (state, dir)
     }
 
+    #[tokio::test]
+    async fn conditional_update_wait_only_preserves_the_running_statement_and_reads_completion() {
+        let (state, _dir) = test_web_state().await;
+        let registered = state
+            .app
+            .running_queries
+            .register_task_for_terminal_confirmation("type-step".to_string(), Default::default());
+        let token = registered.token();
+        let request = serde_json::from_value(serde_json::json!({"executionId":"type-step", "cancel":false})).unwrap();
+        let wait = cancel_conditional_update(AxumState(state), HeaderMap::new(), Json(request));
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(Duration::from_millis(5), &mut wait).await.is_err());
+        assert!(!token.is_cancelled());
+        registered.finish_with_database_result(&Ok::<_, dbx_core::query::QueryExecutionError>(()));
+        let result = wait.await.unwrap().0;
+        assert!(!result.requested && result.terminal);
+        assert_eq!(result.database_terminal, Some(true));
+    }
+
+    #[tokio::test]
+    async fn conditional_update_omitted_cancel_keeps_the_existing_cancellation_contract() {
+        let (state, _dir) = test_web_state().await;
+        let registered = state
+            .app
+            .running_queries
+            .register_task_for_terminal_confirmation("old-caller".to_string(), Default::default());
+        let token = registered.token();
+        let completion = tokio::spawn(async move {
+            token.cancelled().await;
+            drop(registered);
+        });
+        let request = serde_json::from_value(serde_json::json!({"executionId":"old-caller"})).unwrap();
+        let result = cancel_conditional_update(AxumState(state), HeaderMap::new(), Json(request)).await.unwrap().0;
+        completion.await.unwrap();
+        assert!(result.requested && result.terminal);
+        assert_eq!(result.database_terminal, Some(false));
+    }
+
+    #[tokio::test]
+    async fn duplicate_type_execution_is_unknown_and_does_not_replace_the_receipt() {
+        let (state, _dir) = test_web_state().await;
+        let binding = dbx_core::storage::TypeExecutionBinding {
+            execution_id: "type-duplicate".into(),
+            context: dbx_core::storage::TypeRecoveryContext { plan_id: "plan".into(), step_id: "step".into() },
+            connection_id: "original".into(),
+            database: "service".into(),
+            schema: Some("APP".into()),
+            sql: "CREATE TYPE APP.T AS OBJECT (ID NUMBER)".into(),
+        };
+        state.app.storage.claim_type_execution(&binding).await.unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "executionId": binding.execution_id, "connectionId": binding.connection_id,
+            "database": binding.database, "schema": binding.schema, "sql": binding.sql,
+            "typeRecovery": { "planId": "plan", "stepId": "step" }
+        }))
+        .unwrap();
+        let error =
+            execute_conditional_update(AxumState(state.clone()), HeaderMap::new(), Json(request)).await.unwrap_err();
+        let envelope = serde_json::to_value(&error.error).unwrap();
+        assert_eq!(envelope["operationOutcome"], "unknown");
+        assert_eq!(envelope["code"], "DBX-LEGACY-0001");
+        assert_eq!(state.app.storage.type_execution_terminal(&binding).await.unwrap(), Some(false));
+        assert!(state.app.running_queries.diagnostics().active_execution_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn type_observation_checks_binding_and_current_mcp_permissions() {
+        let (state, _dir) = test_web_state().await;
+        let binding = dbx_core::storage::TypeExecutionBinding {
+            execution_id: "type-observation".into(),
+            context: dbx_core::storage::TypeRecoveryContext { plan_id: "plan".into(), step_id: "step".into() },
+            connection_id: "original".into(),
+            database: "service".into(),
+            schema: Some("APP".into()),
+            sql: "CREATE TYPE APP.T AS OBJECT (ID NUMBER)".into(),
+        };
+        state.app.storage.claim_type_execution(&binding).await.unwrap();
+        state.app.storage.finish_type_execution(&binding).await.unwrap();
+        let request = || {
+            serde_json::from_value(
+                serde_json::json!({ "executionId": binding.execution_id, "cancel": false, "typeRecovery": binding }),
+            )
+            .unwrap()
+        };
+        let result =
+            cancel_conditional_update(AxumState(state.clone()), HeaderMap::new(), Json(request())).await.unwrap().0;
+        assert_eq!(result.database_terminal, Some(true));
+        let mut mismatched: CancelRequest = request();
+        mismatched.type_recovery.as_mut().unwrap().sql.push(';');
+        assert!(cancel_conditional_update(AxumState(state.clone()), HeaderMap::new(), Json(mismatched)).await.is_err());
+        let mut headers = HeaderMap::new();
+        headers.insert("x-dbx-mcp-request", HeaderValue::from_static("1"));
+        assert!(cancel_conditional_update(AxumState(state), headers, Json(request())).await.is_err());
+    }
+
     fn deploy_result(status: &str, statement_count: usize) -> dbx_core::query::SchemaDiffDeployResult {
         dbx_core::query::SchemaDiffDeployResult {
             transaction_id: "deploy-test".to_string(),
@@ -1703,8 +2024,10 @@ mod tests {
             result: dbx_core::db::QueryResult {
                 columns: vec!["Error".to_string()],
                 column_types: vec![],
+                deferred_large_value_cells: Vec::new(),
                 column_sortables: vec![],
                 spatial_columns: vec![],
+                raw_key_cells: Vec::new(),
                 spatial_values: vec![],
                 rows: vec![vec![serde_json::json!("relation customer_orders does not exist")]],
                 affected_rows: 0,

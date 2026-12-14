@@ -3,10 +3,10 @@
 import { createApp, h, nextTick, reactive, shallowRef } from "vue";
 import { createPinia, setActivePinia } from "pinia";
 import { createI18n } from "vue-i18n";
-import { language, syntaxTree } from "@codemirror/language";
+import { ensureSyntaxTree, language, syntaxTree } from "@codemirror/language";
 import { EditorView, showTooltip } from "@codemirror/view";
 import { toggleLineComment, undo } from "@codemirror/commands";
-import { completionStatus, currentCompletions, startCompletion } from "@codemirror/autocomplete";
+import { acceptCompletion, setSelectedCompletion, completionStatus, currentCompletions, startCompletion } from "@codemirror/autocomplete";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import QueryEditor from "../QueryEditor.vue";
 import type { QueryEditorProps } from "../queryEditorTypes";
@@ -16,6 +16,7 @@ const cleanups: Array<() => void> = [];
 
 afterEach(() => {
   for (const cleanup of cleanups.splice(0).reverse()) cleanup();
+  window.getSelection()?.removeAllRanges();
   vi.restoreAllMocks();
 });
 
@@ -69,6 +70,125 @@ async function expectSqlCompletion(view: EditorView) {
 }
 
 describe("QueryEditor language capabilities", () => {
+  it("keeps completion closed when Space recases a SQL Server keyword", async () => {
+    const sql = "CREATE TABLE users (label INT);\nSELECT * FROM users where";
+    const { view, settings } = await mountEditor({ databaseType: "sqlserver", dialect: "sqlserver", modelValue: sql, initialSelection: { anchor: sql.length, head: sql.length } });
+    settings.editorSettings.completionTriggerMode = "positional";
+    settings.editorSettings.sqlServerSpaceConfirmsCompletion = true;
+    settings.editorSettings.sqlFormatter.keywordCase = "upper";
+    settings.editorSettings.completionAutoActivationDelayMs = 0;
+    await nextTick();
+    view.focus();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", bubbles: true, cancelable: true }));
+      expect(view.state.doc.toString()).toBe(sql.replace(/where$/, "WHERE "));
+      expect(view.state.selection.main.head).toBe(sql.length + 1);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(completionStatus(view.state)).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    view.dispatch(view.state.replaceSelection("exis"), { userEvent: "input.type" });
+    await vi.waitFor(() => expect(currentCompletions(view.state).some((option) => /^exists\b/i.test(option.label))).toBe(true));
+  });
+
+  it("updates MyBatis highlighting when parameter substitution settings change", async () => {
+    const sql = "SELECT 1 WHERE htm = #{packetCode} AND 1 = 1\nORDER BY htm";
+    const { editor, view, settings, onExecute } = await mountEditor({ modelValue: sql, databaseType: "mysql", dialect: "mysql" });
+    const parameterPosition = sql.indexOf("#{") + 2;
+    ensureSyntaxTree(view.state, sql.length, 1000);
+    expect(syntaxTree(view.state).resolveInner(parameterPosition, 1).name).toBe("SqlParameter");
+    settings.updateEditorSettings({ sqlVariableSyntaxOverrides: { mysql: { mybatis: false } } });
+    await nextTick();
+    ensureSyntaxTree(view.state, sql.length, 1000);
+    expect(syntaxTree(view.state).resolveInner(parameterPosition, 1).name).toBe("LineComment");
+    settings.updateEditorSettings({ sqlVariableSyntaxOverrides: {} });
+    await nextTick();
+    ensureSyntaxTree(view.state, sql.length, 1000);
+    expect(syntaxTree(view.state).resolveInner(parameterPosition, 1).name).toBe("SqlParameter");
+    settings.updateEditorSettings({ sqlVariableSubstitutionEnabled: false });
+    await nextTick();
+    ensureSyntaxTree(view.state, sql.length, 1000);
+    expect(syntaxTree(view.state).resolveInner(parameterPosition, 1).name).toBe("LineComment");
+    settings.updateEditorSettings({ sqlVariableSubstitutionEnabled: true });
+    await nextTick();
+    ensureSyntaxTree(view.state, sql.length, 1000);
+    expect(syntaxTree(view.state).resolveInner(parameterPosition, 1).name).toBe("SqlParameter");
+    expect(view.state.doc.toString()).toBe(sql);
+    expect(editor.requestExecuteAll({ bypassPicker: true })).toBe(true);
+    expect(onExecute.mock.calls[0][0].fullSql).toBe(sql);
+  });
+
+  it("contrasts next-statement SQL completion with MyBatis parameter syntax enabled vs disabled (#16436)", async () => {
+    const sql = "CREATE TABLE users (id INT, seller_id INT);\nSELECT * FROM users WHERE id = #{id};\nsel";
+    const placeholderPos = sql.indexOf("#{id}") + 2;
+    const { view, settings } = await mountEditor({
+      modelValue: sql,
+      databaseType: "mysql",
+      dialect: "mysql",
+      initialSelection: { anchor: sql.length, head: sql.length },
+    });
+
+    // Enabled (default): #{id} is highlighted as a parameter and ';' terminates the previous SQL.
+    ensureSyntaxTree(view.state, sql.length, 1000);
+    expect(syntaxTree(view.state).resolveInner(placeholderPos, 1).name).toBe("SqlParameter");
+    expect(startCompletion(view)).toBe(true);
+    await vi.waitFor(() => expect(completionStatus(view.state)).toBe("active"));
+    const enabledLabels = currentCompletions(view.state).map((option) => option.label);
+    expect(enabledLabels).toContain("SELECT");
+    expect(enabledLabels).toContain("select *");
+    expect(enabledLabels).not.toContain("seller_id");
+
+    // Disabled via per-dialect MyBatis toggle: on the exact same document, #{id}; reverts to a MySQL
+    // '#' comment line so moving the cursor to `sel` keeps `users` in scope.
+    settings.updateEditorSettings({ sqlVariableSyntaxOverrides: { mysql: { mybatis: false } } });
+    await nextTick();
+    ensureSyntaxTree(view.state, sql.length, 1000);
+    expect(syntaxTree(view.state).resolveInner(placeholderPos, 1).name).toBe("LineComment");
+    view.dispatch({ selection: { anchor: sql.length } });
+    expect(startCompletion(view)).toBe(true);
+    await vi.waitFor(() => expect(currentCompletions(view.state).map((option) => option.label)).toContain("seller_id"));
+    expect(currentCompletions(view.state).map((option) => option.label)).not.toContain("select *");
+
+    // Re-enabled: next-statement completion returns to SQL templates/keywords without leaking columns.
+    settings.updateEditorSettings({ sqlVariableSyntaxOverrides: {} });
+    await nextTick();
+    ensureSyntaxTree(view.state, sql.length, 1000);
+    expect(syntaxTree(view.state).resolveInner(placeholderPos, 1).name).toBe("SqlParameter");
+    view.dispatch({ selection: { anchor: sql.length } });
+    expect(startCompletion(view)).toBe(true);
+    await vi.waitFor(() => {
+      const restoredLabels = currentCompletions(view.state).map((option) => option.label);
+      expect(restoredLabels).toContain("SELECT");
+      expect(restoredLabels).toContain("select *");
+      expect(restoredLabels).not.toContain("seller_id");
+    });
+
+    // Disabled globally: #{id}; again behaves as a standard MySQL '#' comment line.
+    settings.updateEditorSettings({ sqlVariableSubstitutionEnabled: false });
+    await nextTick();
+    ensureSyntaxTree(view.state, sql.length, 1000);
+    expect(syntaxTree(view.state).resolveInner(placeholderPos, 1).name).toBe("LineComment");
+    view.dispatch({ selection: { anchor: sql.length } });
+    expect(startCompletion(view)).toBe(true);
+    await vi.waitFor(() => expect(currentCompletions(view.state).map((option) => option.label)).toContain("seller_id"));
+  });
+  it.each([
+    ["p_", "p_input"],
+    ["v_", "v_local"],
+  ])("completes and inserts MySQL routine value %s (#12293)", async (prefix, expected) => {
+    const sql = `CREATE PROCEDURE p(IN p_input INT)\nBEGIN\nDECLARE v_local INT;\nSELECT ${prefix}`;
+    const { view } = await mountEditor({ databaseType: "mysql", modelValue: sql, initialSelection: { anchor: sql.length, head: sql.length } });
+    expect(startCompletion(view)).toBe(true);
+    await vi.waitFor(() => expect(completionStatus(view.state)).toBe("active"));
+    expect(currentCompletions(view.state)[0]?.label).toBe(expected);
+    view.dispatch({ effects: setSelectedCompletion(0) });
+    await vi.waitFor(() => expect(acceptCompletion(view)).toBe(true));
+    expect(view.state.doc.toString()).toBe(sql.slice(0, -prefix.length) + expected);
+  });
+
   it("does not install SQL grammar or expose SQL completions for Qdrant", async () => {
     const { view } = await mountEditor();
     expectPlainText(view);

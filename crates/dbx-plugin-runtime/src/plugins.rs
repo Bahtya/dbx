@@ -7,6 +7,7 @@ use serde::Serialize;
 use tokio::process::Command;
 
 mod assets;
+mod endpoint;
 mod filesystem;
 mod host;
 mod installer;
@@ -16,6 +17,7 @@ mod lifecycle;
 mod lifecycle_tests;
 mod manifest;
 mod marketplace;
+pub mod observation;
 mod runtime;
 
 pub use assets::PluginUiAsset;
@@ -50,7 +52,8 @@ pub use manifest::{
     PluginDriverManifest, PluginEngines, PluginEntrypoints, PluginFieldCondition, PluginFieldConditionClause,
     PluginFieldConditionLiteral, PluginFilesystemCapability, PluginFilesystemProviderContribution,
     PluginFormFieldBinding, PluginFormFieldDefinition, PluginFormFieldOption, PluginFormFieldPicker,
-    PluginFormFieldPickerKind, PluginFormFieldType, PluginManifest, PluginUiEntrypoint, PluginWorkbenchContribution,
+    PluginFormFieldPickerKind, PluginFormFieldType, PluginManifest, PluginMcpAccess, PluginMcpContribution,
+    PluginMcpScope, PluginMcpToolDeclaration, PluginMcpToolset, PluginUiEntrypoint, PluginWorkbenchContribution,
     PLUGIN_CONNECTION_ACTION_METHOD, PLUGIN_CONNECTION_CONNECT_METHOD, PLUGIN_CONNECTION_DISCONNECT_METHOD,
     PLUGIN_CONNECTION_TEST_METHOD, SUPPORTED_PLUGIN_HOST_API_VERSION, SUPPORTED_PLUGIN_HOST_FEATURES,
     SUPPORTED_PLUGIN_MANIFEST_VERSION, SUPPORTED_PLUGIN_PERMISSIONS, SUPPORTED_PLUGIN_PROTOCOL_VERSION,
@@ -556,8 +559,46 @@ impl PluginDriverSession {
         self.sidecar.shutdown().await
     }
 
+    /// Confirm JDBC cleanup for an owned native-operation scope. Ordinary shutdown remains best effort.
+    pub async fn shutdown_confirmed(&self) -> Result<(), String> {
+        if let Some(logical) = &self.logical {
+            return logical.close_confirmed().await;
+        }
+        if self.driver_id == "jdbc" {
+            let closed: Result<serde_json::Value, _> = self
+                .sidecar
+                .invoke_with_timeout(
+                    "close",
+                    serde_json::json!({}),
+                    Some(&self.driver_id),
+                    Some(Duration::from_secs(3)),
+                )
+                .await;
+            let acknowledged = closed.and_then(|value| {
+                if value["ok"] == true {
+                    Ok(())
+                } else {
+                    Err("JDBC session cleanup was not confirmed".to_string())
+                }
+            });
+            let stopped = self.sidecar.shutdown().await;
+            return acknowledged.and(stopped);
+        }
+        self.sidecar.shutdown().await
+    }
+
     pub fn is_available(&self) -> bool {
-        self.logical.as_ref().is_none_or(|logical| logical.is_available())
+        match &self.logical {
+            Some(logical) => logical.is_available(),
+            None => self.sidecar.status().state == PluginSessionState::Running,
+        }
+    }
+
+    pub fn has_in_flight_request(&self) -> bool {
+        match &self.logical {
+            Some(logical) => logical.has_in_flight_request(),
+            None => self.sidecar.has_pending_requests(),
+        }
     }
 
     pub async fn pid(&self) -> Option<u32> {
@@ -576,7 +617,7 @@ impl PluginDriverSession {
         self.sidecar.send_binary(channel, data).await
     }
 
-    #[cfg(all(any(test, feature = "test-support"), unix))]
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn start_for_test(
         plugin: InstalledPlugin,
         driver_id: String,

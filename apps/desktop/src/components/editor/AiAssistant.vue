@@ -1,6 +1,7 @@
 <script lang="ts">
 // Aliased because `<script setup>` imports the same binding and the two blocks
 // share one module scope.
+import { refreshSavedSqlEditorPositions } from "@/lib/app/savedSqlEditorPosition";
 import { reactive as createReactiveMap } from "vue";
 
 /**
@@ -38,6 +39,20 @@ const conversationLoadedSkillIds = createReactiveMap(new Map<string, string[]>()
 const conversationLoadedSkillBodies = createReactiveMap(new Map<string, LoadedSkillBody[]>());
 /** Conversations whose one-time hint has already been shown. */
 const conversationSkillHintSeen = new Set<string>();
+
+/**
+ * Live plugin attachment lists per conversation id, shared by every panel
+ * instance. Desktop background runs keep the old component's closure alive after
+ * the panel is closed and reopened; a per-instance map would let that closure
+ * write its pre-close attachments back over a newer choice made in the new panel.
+ */
+const conversationPluginConnectionIds = createReactiveMap(new Map<string, string[]>());
+/**
+ * Per-conversation write chain for attachment patches. Each toggle enqueues its
+ * patch so two quick clicks land in click order — the database cannot reorder
+ * them, and the last click always wins.
+ */
+const pluginAttachmentWriteChains = new Map<string, Promise<void>>();
 </script>
 
 <script setup lang="ts">
@@ -45,6 +60,7 @@ import { computed, defineAsyncComponent, h, nextTick, onMounted, onUnmounted, re
 import { uuid } from "@/lib/common/utils";
 import { useI18n } from "vue-i18n";
 import { translateBackendError } from "@/i18n/backend-errors";
+import { appendConnectionErrorHints } from "@/lib/connection/connectionErrorHints";
 import { deferUntilPanelResizeEnd, isPanelResizing } from "@/lib/app/panelResizeState";
 import {
   ArrowDown,
@@ -54,8 +70,10 @@ import {
   Bot,
   Camera,
   Check,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Clock,
   Hourglass,
   CircleSlash,
@@ -74,11 +92,14 @@ import {
   MessageSquarePlus,
   Minimize2,
   Pencil,
+  Plug,
+  Pin,
   Plus,
   RefreshCw,
   Server,
   ShieldCheck,
   Table2,
+  Target,
   Play,
   Square,
   Sparkles,
@@ -144,6 +165,7 @@ import {
   type CustomPromptContext,
 } from "@/lib/ai/ai";
 import { activeAiRunBinding, aiContextTargetFor, bindingForSnapshot, resolveConversationBinding, resolveExternalSendTarget, sameConversationBinding, type AiConversationBinding } from "@/lib/ai/aiConversationBinding";
+import { resolveComposerDatabaseReset, toggleSelectedDatabase, withDatabaseSelected, type AiComposerScope } from "@/lib/ai/aiComposerDatabases";
 import type { AiExternalContextRequest } from "@/lib/ai/aiExternalContext";
 import {
   AI_IMAGE_ATTACHMENT_MAX_BYTES,
@@ -173,7 +195,7 @@ import { isAiConfigModelCandidate, isCliProvider } from "@/lib/ai/aiConfigCandid
 import { deleteConversationWithCancellation, stopAiGenerationWithFallback } from "@/lib/ai/aiConversationLifecycle";
 import { AiGenerationGuard } from "@/lib/ai/aiGenerationGuard";
 import { applyStatusEvent, createGenerationStatus, createStatusTicker, liveAnnouncementText, markCancelling, shouldShowLongRunningHint, statusText, toolLabel, STATUS_IDLE_THRESHOLD_MS, type AiGenerationStatus } from "@/lib/ai/aiGenerationStatus";
-import { supportsBackgroundAiRuns } from "@/lib/ai/aiRuntimeStrategy";
+import { resolveAiRuntimeStrategy, supportsBackgroundAiRuns } from "@/lib/ai/aiRuntimeStrategy";
 import {
   acquireDesktopAiRunSlot,
   activeDesktopAiRuns,
@@ -192,7 +214,7 @@ import {
 } from "@/lib/ai/desktopAiRunRegistry";
 import { createDesktopAiRunSnapshotScheduler } from "@/lib/ai/desktopAiRunSnapshotScheduler";
 import { isTauriRuntime } from "@/lib/backend/tauriRuntime";
-import { addConfiguredAiModel, aiModelOptions } from "@/lib/ai/aiConfigList";
+import { addConfiguredAiModel, aiModelOptions, removeConfiguredAiModel } from "@/lib/ai/aiConfigList";
 import { orderAiConfigsForDisplay } from "@/lib/ai/aiConfigOrdering";
 import { effortSelectionEquals, runtimeEffortFromPreference } from "@/lib/ai/aiEffortPreference";
 import { useAiModelCatalog } from "@/composables/useAiModelCatalog";
@@ -202,6 +224,7 @@ import { databaseManifestEntry } from "@/lib/database/databaseDriverManifest";
 
 import type { AgentEvent } from "@/lib/backend/tauri";
 import { buildAiAgentPlan } from "@/lib/ai/aiAgentPlan";
+import { comparePluginConnectionOrder } from "@/lib/ai/pluginConnectionOrder";
 import { extractFirstSqlCodeBlock, extractSingleSqlCodeBlock } from "@/lib/ai/aiSqlExecutionPolicy";
 import type { AiSqlActionReport } from "@/lib/ai/aiSqlActionFeedback";
 import { productionContextForDatabase } from "@/lib/database/productionSafety";
@@ -210,10 +233,31 @@ import { buildAiAgentStepItems, formatAgentToolName, formatToolDurationMs, toolC
 import { createAiShikiCodeHighlighter, type AiCodeHighlighter } from "@/lib/ai/aiCodeHighlighter";
 import { createAiMessageRenderer } from "@/lib/ai/aiMessageRender";
 import { formatAiInlineMarkdown, handleAiMarkdownLinkClick } from "@/lib/ai/aiMarkdown";
-import { aiStream, aiCancelStream, resolveAiToolApproval, saveAiConversation, saveAiRun, saveAiRunState, loadAiConversations, loadAiRuns, deleteAiConversation, listSchemas, listTables, listUserSkills, readUserSkills, type AiConversation, type AiRun, type AiRunStatus } from "@/lib/backend/api";
+import {
+  aiStream,
+  aiCancelStream,
+  resolveAiToolApproval,
+  saveAiConversation,
+  updateAiConversationPluginConnections,
+  saveAiConversationPin,
+  saveAiRun,
+  saveAiRunState,
+  loadAiConversations,
+  loadAiRuns,
+  deleteAiConversation,
+  listSchemas,
+  listTables,
+  listUserSkills,
+  readUserSkills,
+  getAiPluginToolPlugins,
+  listPlugins,
+  type AiConversation,
+  type AiRun,
+  type AiRunStatus,
+} from "@/lib/backend/api";
 import type { AiMessage } from "@/lib/backend/api";
 import type { AiConfigItem, AiEffortCapability, AiEffortOption, AiEffortSelection } from "@/types/ai";
-import type { ConnectionConfig, QueryTab, SavedSqlFile, TableInfo } from "@/types/database";
+import type { ConnectionConfig, InstalledPlugin, QueryTab, SavedSqlFile, TableInfo } from "@/types/database";
 import { fetchNamespaceOptionsForConnection, useDatabaseOptions } from "@/composables/useDatabaseOptions";
 import { useSchemaOptions } from "@/composables/useSchemaOptions";
 import { encodeSelectableDatabaseValue, formatDatabaseLabel, resolveDefaultDatabase } from "@/lib/database/defaultDatabase";
@@ -248,9 +292,12 @@ import { saveTextFile } from "@/lib/export/saveTextFile";
 import { buildAiAnalysisExport } from "@/lib/export/aiAnalysisExport";
 import { buildAiConversationExport, type AiConversationExportFormat } from "@/lib/export/aiConversationExport";
 import { buildAiConversationSearchIndex, filterAiConversationSearchIndex } from "@/lib/ai/aiConversationSearch";
+import { mostRecentConversation, sortAiConversations, splitPinnedConversations } from "@/lib/ai/aiConversationOrder";
 import { applyCapabilities, resolveConversationPicker, resolveDefaultPickerAction, type AiPickerAmbient, type AiPickerConversationRecord, type AiPickerSelection } from "@/lib/ai/aiConversationPicker";
 import { createAiConversationPickerController } from "@/lib/ai/aiConversationPickerState";
 import AiAttachmentCard from "@/components/editor/AiAttachmentCard.vue";
+import { cancelSessionToolApprovals } from "@/lib/ai/aiAgentStepPresentation";
+import { useAiToolApprovalDock } from "@/composables/useAiToolApprovalDock";
 import AiToolApprovalCard from "@/components/editor/AiToolApprovalCard.vue";
 import { resolveAiMessageCopyText } from "@/lib/ai/aiMessageCopy";
 import { buildPluginAiRequest, createPluginAiConversation, pluginComposerConnectionLabel, pluginContextConnectionId, pluginContextFromMessages, pluginContextText, streamPluginAiConversation, type AiPluginContext, type AiPluginConversationRequest } from "@/lib/ai/aiPluginConversation";
@@ -293,7 +340,8 @@ const { openTableTarget } = useNavigationTargets({
 const { toast } = useToast();
 const { isDark } = useTheme();
 const supportsCliProviders = isTauriRuntime();
-const backgroundAiRunsEnabled = supportsBackgroundAiRuns();
+const aiRuntimeStrategy = resolveAiRuntimeStrategy();
+const backgroundAiRunsEnabled = supportsBackgroundAiRuns(aiRuntimeStrategy);
 
 type AiMessageMention =
   | {
@@ -362,7 +410,7 @@ interface ChatMessage {
    *  `writeSqlConfirmation` / `productionWriteBlocked` mark backend-generated,
    *  localized confirmation/block messages so the UI does not re-detect them
    *  from text phrasing. */
-  kind?: "contextSummary" | "writeSqlConfirmation" | "productionWriteBlocked";
+  kind?: "contextSummary" | "writeSqlConfirmation" | "productionWriteBlocked" | "outputTruncated";
   /** Per-message token stats from the last agent run; ephemeral, not persisted. */
   tokens?: { input: number; output: number };
   /**
@@ -516,6 +564,242 @@ const picker = createAiConversationPickerController({
 const assistantMode = picker.mode;
 /** The shown action entry (`auto` included); the next send resolves it (#9118). */
 const activeAction = picker.action;
+
+/*
+ * Plugin tools attached to the shown conversation (#13978).
+ *
+ * Opening a plugin connection (an SSH terminal, for example) is not consent for
+ * the assistant: the backend exposes plugin tools only for connections listed
+ * here, plus the target when the target itself is a plugin connection. The list
+ * is conversation-scoped (persisted on the record, held on a draft until the
+ * first send) and frozen with the run target, so a mid-run change only affects
+ * the next send.
+ */
+const draftPluginConnectionIds = ref<string[]>([]);
+/** Plugins whose "built-in AI tools" switch is on; others cannot contribute tools. */
+const pluginToolPluginIds = ref<Set<string>>(new Set());
+/** Plugin display names for the attachment list, by plugin id. */
+const pluginToolPluginNames = ref<Map<string, string>>(new Map());
+const pluginToolsOpen = ref(false);
+
+async function loadPluginToolCatalog() {
+  const [enabled, plugins] = await Promise.all([getAiPluginToolPlugins().catch(() => [] as string[]), listPlugins().catch(() => [] as InstalledPlugin[])]);
+  pluginToolPluginIds.value = new Set(enabled);
+  pluginToolPluginNames.value = new Map(plugins.filter((plugin) => plugin.compatibility?.compatible !== false).map((plugin) => [plugin.manifest.id, plugin.manifest.name || plugin.manifest.id]));
+}
+void loadPluginToolCatalog();
+
+/** Attachment list owned by `targetConversationId` (or the unsaved draft). */
+function pluginAttachmentIdsFor(targetConversationId: string): string[] {
+  if (!targetConversationId) return draftPluginConnectionIds.value;
+  // The live map wins over a record: a first snapshot can be in flight while the
+  // user toggles, and the record only catches up after that save resolves.
+  const live = conversationPluginConnectionIds.get(targetConversationId);
+  if (live !== undefined) return live;
+  const record = conversations.value.find((conversation) => conversation.id === targetConversationId);
+  return record ? (record.pluginConnectionIds ?? []) : [];
+}
+
+/** Hands the unsaved draft's attachments to the conversation id minted for them. */
+function migrateUnsavedPluginAttachments(id: string) {
+  if (!id || !draftPluginConnectionIds.value.length) return;
+  conversationPluginConnectionIds.set(id, [...draftPluginConnectionIds.value]);
+  draftPluginConnectionIds.value = [];
+}
+
+const attachedPluginConnectionIds = computed(() => pluginAttachmentIdsFor(conversationId.value));
+
+/** The target is a plugin connection: it is always attached and follows the target. */
+const isPluginConnectionTarget = computed(() => boundConnection.value?.db_type === "plugin");
+
+/** Plugin connections the user currently has open, AI tools enabled or not. */
+const openPluginConnections = computed(() => connectionStore.connections.filter((connection) => connection.db_type === "plugin" && connectionStore.connectedIds.has(connection.id)));
+
+/** Open plugin connections whose plugin has built-in AI tools enabled. */
+const eligiblePluginConnections = computed(() => openPluginConnections.value.filter((connection) => !!connection.plugin_id && pluginToolPluginIds.value.has(connection.plugin_id)));
+
+// The control is reachable as soon as any plugin connection is open, because the
+// catalog can be stale: a plugin enabled in Plugin Center while the panel stayed
+// mounted, or a connection opened after mount. Reloading on every open/close (and
+// when the popover opens) makes both orders work without a remount.
+watch(
+  () =>
+    openPluginConnections.value
+      .map((connection) => connection.id)
+      .sort()
+      .join(","),
+  () => void loadPluginToolCatalog(),
+);
+
+const eligiblePluginConnectionIds = computed(() => new Set(eligiblePluginConnections.value.map((connection) => connection.id)));
+
+/**
+ * Mirrors `MAX_OPEN_CONNECTIONS` in `crates/dbx-core/src/ai/plugin_tools.rs`: the
+ * backend filters to the attached connections, sorts them and keeps at most this
+ * many. The UI must compute the same set, or a ninth attachment would look
+ * active and silently do nothing.
+ */
+const MAX_PLUGIN_TOOL_CONNECTIONS = 8;
+
+/** Attached + open + AI-enabled connections, in the order the backend keeps. */
+const effectivePluginConnections = computed(() => {
+  const attached = new Set(attachedPluginConnectionIds.value);
+  return eligiblePluginConnections.value
+    .filter((connection) => attached.has(connection.id))
+    .sort(comparePluginConnectionOrder)
+    .slice(0, MAX_PLUGIN_TOOL_CONNECTIONS);
+});
+
+const effectivePluginConnectionIdSet = computed(() => new Set(effectivePluginConnections.value.map((connection) => connection.id)));
+
+/** Attached connections that can actually contribute tools right now. */
+const activePluginConnectionIds = computed(() => {
+  if (isPluginConnectionTarget.value) return boundConnection.value ? [boundConnection.value.id] : [];
+  return effectivePluginConnections.value.map((connection) => connection.id);
+});
+
+/** Attached connections that are closed (or had their AI tools switched off). */
+const inactivePluginConnectionCount = computed(() => {
+  if (isPluginConnectionTarget.value) return 0;
+  return attachedPluginConnectionIds.value.filter((id) => !eligiblePluginConnectionIds.value.has(id)).length;
+});
+
+/** Attached + eligible connections pushed out by the backend's cap. */
+const overflowPluginConnections = computed(() => eligiblePluginConnections.value.filter((connection) => attachedPluginConnectionIds.value.includes(connection.id) && !effectivePluginConnectionIdSet.value.has(connection.id)).sort(comparePluginConnectionOrder));
+
+interface PluginToolRow {
+  id: string;
+  name: string;
+  pluginId: string;
+  /** Absent when the saved connection no longer exists at all. */
+  connection?: ConnectionConfig;
+  /** Open and AI-enabled: the only rows that can actually contribute tools. */
+  connected: boolean;
+}
+
+const pluginToolGroups = computed(() => {
+  const groups = new Map<string, { pluginId: string; pluginName: string; rows: PluginToolRow[] }>();
+  const add = (row: PluginToolRow) => {
+    const group = groups.get(row.pluginId) ?? {
+      pluginId: row.pluginId,
+      pluginName: row.pluginId ? (pluginToolPluginNames.value.get(row.pluginId) ?? row.pluginId) : "",
+      rows: [],
+    };
+    group.rows.push(row);
+    groups.set(row.pluginId, group);
+  };
+  for (const connection of eligiblePluginConnections.value) {
+    add({ id: connection.id, name: connection.name, pluginId: connection.plugin_id ?? "", connection, connected: true });
+  }
+  // An attached connection that is closed (or had its AI tools switched off)
+  // contributes nothing, but it must stay listed so the user can detach it —
+  // otherwise a selection made while it was open could never be removed.
+  for (const id of attachedPluginConnectionIds.value) {
+    if (eligiblePluginConnectionIds.value.has(id)) continue;
+    const connection = connectionStore.getConfig(id);
+    add({ id, name: connection?.name ?? id, pluginId: connection?.plugin_id ?? "", connection, connected: false });
+  }
+  return [...groups.values()].sort((left, right) => left.pluginName.localeCompare(right.pluginName));
+});
+
+const activePluginConnectionNames = computed(() => eligiblePluginConnections.value.filter((connection) => activePluginConnectionIds.value.includes(connection.id)).map((connection) => connection.name));
+
+const showPluginToolsSelector = computed(() => assistantMode.value === "agent" && !!boundConnection.value && (isPluginConnectionTarget.value || openPluginConnections.value.length > 0 || attachedPluginConnectionIds.value.length > 0));
+
+const pluginToolsTriggerText = computed(() => {
+  if (isPluginConnectionTarget.value) return boundConnection.value?.name ?? "";
+  const names = activePluginConnectionNames.value;
+  if (!names.length) return t("ai.pluginToolsEntry");
+  // Show the extra target(s) in the target row itself: the database stays the SQL
+  // target, while attached plugin connections are additional targets for tool calls.
+  return `${t("ai.pluginToolsEntry")} · ${names[0]}${names.length > 1 ? ` +${names.length - 1}` : ""}`;
+});
+
+const pluginToolsTriggerLabel = computed(() => {
+  if (isPluginConnectionTarget.value) return t("ai.pluginToolsFollowsTarget");
+  if (activePluginConnectionNames.value.length) return t("ai.pluginToolsSelectedTitle", { names: activePluginConnectionNames.value.join(", ") });
+  return t("ai.pluginToolsNoneTitle");
+});
+
+function isPluginConnectionAttached(connectionId: string): boolean {
+  return isPluginConnectionTarget.value ? connectionId === boundConnection.value?.id : attachedPluginConnectionIds.value.includes(connectionId);
+}
+
+/** Patches the attachment column in click order; the last click always wins.
+ *  The chain is module-scoped so a reopened panel serializes against the writes
+ *  an older panel instance still has in flight. The returned promise rejects when
+ *  this write fails, so the caller can tell the user; the chain itself is left
+ *  usable so a later toggle (or repair) can still converge on the latest list. */
+function persistPluginAttachmentIds(targetConversationId: string, ids: string[]): Promise<void> {
+  const previous = pluginAttachmentWriteChains.get(targetConversationId) ?? Promise.resolve();
+  const write = previous.catch(() => {}).then(() => updateAiConversationPluginConnections(targetConversationId, ids));
+  const settled = write.catch(() => {});
+  pluginAttachmentWriteChains.set(targetConversationId, settled);
+  void settled.finally(() => {
+    if (pluginAttachmentWriteChains.get(targetConversationId) === settled) pluginAttachmentWriteChains.delete(targetConversationId);
+  });
+  return write;
+}
+
+function notifyPluginAttachmentSaveFailure(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  toast(t("ai.pluginToolsSaveFailed", { message }), 5000);
+}
+
+/** Shared failure handling for attachment patches (clicks and stale-snapshot
+ *  repairs): tell the user, then retry once with the conversation's current live
+ *  list so a transient failure cannot leave the record on an older selection. */
+function persistPluginAttachmentIdsWithFeedback(targetConversationId: string, ids: string[]): void {
+  void persistPluginAttachmentIds(targetConversationId, ids).catch((error: unknown) => {
+    notifyPluginAttachmentSaveFailure(error);
+    const latest = conversationPluginConnectionIds.get(targetConversationId);
+    if (latest === undefined) return;
+    void persistPluginAttachmentIds(targetConversationId, latest).catch(notifyPluginAttachmentSaveFailure);
+  });
+}
+
+/** Persists one attachment change on the shown conversation (or its draft). */
+function togglePluginConnection(connectionId: string) {
+  if (isPluginConnectionTarget.value) return;
+  const current = attachedPluginConnectionIds.value;
+  const next = current.includes(connectionId) ? current.filter((id) => id !== connectionId) : [...current, connectionId];
+  const targetConversationId = conversationId.value;
+  if (!targetConversationId) {
+    draftPluginConnectionIds.value = next;
+    return;
+  }
+  // Record the click before anything async: a first snapshot built earlier (or
+  // still in flight) must not resurrect the pre-click list.
+  conversationPluginConnectionIds.set(targetConversationId, next);
+  // Patch only this column. A full snapshot save here could race a streaming
+  // transcript save and write older messages over newer ones. A missing row is a
+  // no-op; the landing snapshot's repair below re-applies the live list.
+  persistPluginAttachmentIdsWithFeedback(targetConversationId, next);
+  const record = conversations.value.find((conversation) => conversation.id === targetConversationId);
+  if (!record) return;
+  const updated: AiConversation = { ...record, pluginConnectionIds: next, updatedAt: new Date().toISOString() };
+  const index = conversations.value.findIndex((conversation) => conversation.id === updated.id);
+  if (index >= 0) conversations.value.splice(index, 1, updated);
+}
+
+/**
+ * The plugin connections one run may use. A plugin target always wins (its own
+ * tools only); otherwise the conversation's stored attachments are sent as-is.
+ * The backend resolves them against open + AI-enabled connections, so a closed
+ * or stale id is dropped there rather than racing the catalog load here.
+ */
+function effectivePluginConnectionIds(targetConnectionId: string, targetConversationId: string): string[] {
+  const target = targetConnectionId ? connectionStore.getConfig(targetConnectionId) : undefined;
+  if (target?.db_type === "plugin") return [target.id];
+  return [...pluginAttachmentIdsFor(targetConversationId)];
+}
+
+function onPluginToolsOpenChange(open: boolean) {
+  pluginToolsOpen.value = open;
+  // The eligible set depends on what is open and on Plugin Center switches, both
+  // of which can change while the panel stays mounted.
+  if (open) void loadPluginToolCatalog();
+}
 
 /**
  * Which picker selection each conversation recorded, `raw` only — a capability
@@ -679,8 +963,14 @@ const aiContextTarget = computed<AiContextTarget>(() => aiContextTargetFor(conve
 function restoreInitialConversation() {
   if (!assistantViewMounted || initialConversationRestored || !initialConversationStateLoaded || !settings.isAiConfigLoaded) return;
   initialConversationRestored = true;
-  if (settings.restoreLastConversation && conversations.value[0]) {
-    selectConversation(conversations.value[0]);
+  // A new detached editor starts its own chat instead of implicitly adopting
+  // a conversation that may still be running in the main window.
+  // Pinned conversations sort to index 0, so "restore last" must ask for the
+  // newest one explicitly — otherwise pinning an old chat would hijack startup
+  // (#14226).
+  if (aiRuntimeStrategy !== "desktop-cancel-on-close" && settings.restoreLastConversation) {
+    const lastConversation = mostRecentConversation(conversations.value);
+    if (lastConversation) selectConversation(lastConversation);
   }
 }
 watch(
@@ -690,7 +980,21 @@ watch(
 const conversationSearchQuery = ref("");
 const conversationSearchInput = ref<HTMLInputElement | null>(null);
 const conversationSearchIndex = computed(() => buildAiConversationSearchIndex(conversations.value));
-const filteredConversations = computed(() => filterAiConversationSearchIndex(conversationSearchIndex.value, conversationSearchQuery.value));
+const filteredConversations = computed(() => sortAiConversations(filterAiConversationSearchIndex(conversationSearchIndex.value, conversationSearchQuery.value)));
+// Two sections, pinned on top (#14226). Splitting the FILTERED list keeps a
+// pinned conversation in its section while a search is active, which is where
+// the user expects to find it.
+const conversationSections = computed(() => splitPinnedConversations(filteredConversations.value));
+/** Rows grouped for the history list (#14226). The "Recent" label only shows
+ *  when there is a pinned section above it — with nothing pinned the list stays
+ *  exactly as it was before this feature. */
+const conversationGroups = computed(() => {
+  const { pinned, recent } = conversationSections.value;
+  const groups: { key: string; label: string | null; rows: AiConversation[] }[] = [];
+  if (pinned.length) groups.push({ key: "pinned", label: t("history.pinnedGroup"), rows: pinned });
+  if (recent.length) groups.push({ key: "recent", label: pinned.length ? t("history.recentGroup") : null, rows: recent });
+  return groups;
+});
 const showConversationList = ref(false);
 const renamingConversationId = ref<string | null>(null);
 const renamingConversationTitle = ref("");
@@ -971,6 +1275,10 @@ function discardUnsavedDraftState() {
   conversationLoadedSkillIds.delete(unsavedKey);
   conversationLoadedSkillBodies.delete(unsavedKey);
   conversationPickerSelections.delete(unsavedKey);
+  // Plugin attachments are conversation state too (#13978). The draft can never
+  // be reopened, so a new chat must not inherit the tool surface the abandoned
+  // one had — an attachment is exactly the kind of consent that must not travel.
+  draftPluginConnectionIds.value = [];
   unsavedConversationKey.value = `unsaved:${uuid()}`;
 }
 
@@ -1043,6 +1351,17 @@ watch([skillStateKey, () => selectedSkillChips.value.map((chip) => chip.id).join
   conversationSkillHintSeen.add(key);
   skillHintLatch.value = { key, id: chips[0].id, name: chips[0].name };
 });
+const selectedSkillsCollapsed = ref(false);
+const loadedSelectedSkillsCount = computed(() => selectedSkillChips.value.filter((chip) => chip.loaded).length);
+
+watch(
+  () => selectedSkillChips.value.length,
+  (len) => {
+    if (len === 0) {
+      selectedSkillsCollapsed.value = false;
+    }
+  },
+);
 // Minting the unsaved chat's id on its first send (or when queueing) is not a
 // conversation switch: move the unsaved chat's skill state onto the id it just
 // adopted, or the brand-new id would read as a fresh conversation (Req 14) and
@@ -1733,12 +2052,47 @@ async function applyManualModel(configId: string) {
   const config = settings.aiConfigs.find((item) => item.id === configId);
   if (!config) return;
   try {
-    if (config.model.trim() !== modelId) {
-      await settings.updateAiConfigItem(configId, { models: addConfiguredAiModel(config.models, modelId) });
-    }
+    await settings.updateAiConfigItem(configId, { models: addConfiguredAiModel(config.models, modelId) });
     handleModelSelect(configId, modelId);
     manualModelConfigId.value = "";
     manualModelId.value = "";
+  } catch (error) {
+    toast(translateBackendError(t, error));
+  }
+}
+
+function canRemoveModel(config: AiConfigItem, modelId: string): boolean {
+  if (isCliProvider(config.provider) && modelId === "default") return false;
+  const isDiscovered = (modelCatalogs.get(config.id)?.models ?? []).some((m) => m.id === modelId);
+  if (isDiscovered) return false;
+  const preset = getAiProviderPreset(config.provider, config.endpoint);
+  if (preset.group === "partner" && (preset.models ?? []).some((m) => m.name.trim() === modelId)) {
+    return false;
+  }
+  return (config.models ?? []).some((m) => m.name.trim() === modelId);
+}
+
+async function handleRemoveModel(configId: string, modelId: string) {
+  const config = settings.aiConfigs.find((item) => item.id === configId);
+  if (!config) return;
+  const nextModels = removeConfiguredAiModel(config.models, modelId);
+  const updates: Partial<AiConfigItem> = { models: nextModels };
+  if (config.model.trim() === modelId) {
+    updates.model = isCliProvider(config.provider) ? "default" : (nextModels[0]?.name ?? "");
+  }
+  try {
+    await settings.updateAiConfigItem(configId, updates);
+    if (settings.activeModel?.configId === configId && settings.activeModel?.modelId === modelId) {
+      const remaining = aiModelOptions({ ...config, ...updates }, modelCatalogs.get(configId)?.models ?? []);
+      const nextActiveModelId = remaining[0]?.id;
+      if (nextActiveModelId) {
+        handleModelSelect(configId, nextActiveModelId);
+      } else {
+        settings.updateActiveModel(null);
+      }
+    }
+    effortCatalogs.delete(effortKey(configId, modelId));
+    closeEffortMenu();
   } catch (error) {
     toast(translateBackendError(t, error));
   }
@@ -2097,8 +2451,33 @@ async function resolveAutoAction(text: string, mode: AiAssistantMode, showProgre
 
 /** Messages visible in the chat UI (excludes hidden context summaries). */
 const visibleMessages = computed(() => messages.value.filter((m) => m.kind !== "contextSummary"));
+const pendingApprovalSteps = useAiToolApprovalDock(() => visibleMessages.value);
+const truncatedReply = computed(() => {
+  const last = visibleMessages.value[visibleMessages.value.length - 1];
+  return last?.role === "assistant" && last.kind === "outputTruncated" && !last.failed ? last : null;
+});
+
+function continueTruncatedReply(message: ChatMessage) {
+  if (message !== truncatedReply.value || isGenerating.value || isAttachmentProcessing.value || currentQueuedInput.value || !activeFullConfig.value) return;
+  clearPendingWriteGrant();
+  // Reuse the normal send lifecycle, while keeping the composer's unsent draft
+  // and attachments out of this follow-up. The reply retains its original target.
+  pendingAutoSends.push({
+    conversationId: conversationId.value,
+    text: t("ai.continueGenerationPrompt"),
+    messages: messages.value,
+    mode: "ask",
+    action: "general",
+    pluginContext: pluginContext.value,
+    binding: message.sourceBinding ?? conversationBinding.value,
+  });
+  void send();
+}
 
 function messagesForAgentHistory(historyMessages: ChatMessage[]): AiMessage[] {
+  // Some reasoning models spend the entire budget before emitting visible text.
+  // Replaying an empty assistant turn is rejected by several provider APIs.
+  historyMessages = historyMessages.filter((message) => message.role !== "assistant" || message.kind !== "outputTruncated" || !!message.content);
   const toModelMessage = (message: ChatMessage): AiMessage => ({
     role: message.role,
     content: messageContentForModel(message),
@@ -2212,7 +2591,7 @@ const proposalConfirmMessage = computed<ChatMessage | null>(() => {
     const msg = messages.value[i];
     if (msg.kind === "contextSummary") continue;
     if (msg.role !== "assistant") return null;
-    if (!msg.content) return null;
+    if (!msg.content || msg.kind === "outputTruncated") return null;
     // Backend-generated write confirmations are localized, so the English/Chinese
     // phrase detectors cannot recognize them; the `kind` marker plus one exact
     // SQL block is the structural proof of actionability.
@@ -2357,7 +2736,7 @@ function selectModeActionItem(action: AiActionSelection) {
 }
 
 const { databaseOptions, loadDatabaseOptions } = useDatabaseOptions();
-const { loadSchemaOptions, getSchemaOptionsForDb, isLoadingSchemas } = useSchemaOptions();
+const { loadSchemaOptions, getSchemaOptionsForDb, getSchemaOptionsError, isLoadingSchemas } = useSchemaOptions();
 
 // Dameng presents schemas as its top-level namespace, unlike the other
 // connection types that rely on the shared database-options loader.
@@ -2422,44 +2801,92 @@ function syncSelectedDatabases() {
   const active = selectedNamespace.value;
   const available = dbSelectOptions.value.map((option) => option.database);
   const retained = selectedDatabases.value.filter((database) => available.includes(database));
-  const next = retained.length ? retained : active ? [active] : [];
+  // The target is always part of the scope: the run executes on it even when the
+  // options list has not loaded yet, and @ mentions resolve against the selection
+  // (#12972).
+  const next = withDatabaseSelected(retained.length ? retained : active ? [active] : [], active);
   removeMentionsOfDatabases(selectedDatabases.value.filter((database) => !next.includes(database)));
   selectedDatabases.value = next;
 }
 
 function toggleDatabase(database: string) {
-  if (selectedDatabaseValues.value.has(database)) {
-    if (selectedDatabases.value.length === 1) return;
-    selectedDatabases.value = selectedDatabases.value.filter((item) => item !== database);
-    removeMentionsOfDatabases([database]);
-  } else {
-    selectedDatabases.value = [...selectedDatabases.value, database];
+  // Extra selected databases are read-only context. The target is set through
+  // `setDatabaseTarget` instead, so unchecking cannot silently move SQL elsewhere.
+  const next = toggleSelectedDatabase(selectedDatabases.value, database, selectedNamespace.value);
+  if (!next) return;
+  removeMentionsOfDatabases(selectedDatabases.value.filter((database) => !next.includes(database)));
+  selectedDatabases.value = next;
+}
+
+/** Drop the extra context databases. The target itself is never deselectable (#12972). */
+function clearDatabaseSelection() {
+  const next = selectedNamespace.value ? [selectedNamespace.value] : [];
+  removeMentionsOfDatabases(selectedDatabases.value.filter((database) => !next.includes(database)));
+  selectedDatabases.value = next;
+}
+
+/** Whether `database` is the namespace this chat executes on. */
+function isTargetNamespace(database: string): boolean {
+  return !!database && database === selectedNamespace.value;
+}
+
+/**
+ * Make `database` the database this chat executes on (#12972).
+ *
+ * The conversation binding is the single execution target (SQL actions, agent
+ * handoff, write confirmations), so retargeting writes it — it must not touch the
+ * visible editor tab (#9902). Dameng's top-level namespace is a schema, so there
+ * the target is the conversation schema, not its configured database.
+ */
+function setDatabaseTarget(database: string) {
+  const connection = boundConnection.value;
+  if (!connection || !database || isTargetNamespace(database)) return;
+  clearContextReferences();
+  selectedDatabases.value = withDatabaseSelected(selectedDatabases.value, database);
+  if (resolveAiNamespaceSelection({ database: boundDatabase.value, schema: boundSchema.value }, connection).kind === "schema") {
+    void rebindConversation(connection, boundDatabase.value, database);
+    return;
   }
+  // A schema belongs to one database: the previous one may not exist (or may
+  // name a different namespace) in the database being retargeted, and it is used
+  // for metadata reads and SQL execution alike (#12972). Re-pick it instead.
+  void rebindConversation(connection, database, undefined);
 }
 
 const selectedNamespace = computed(() => (boundConnection.value ? resolveAiNamespaceSelection({ database: boundDatabase.value, schema: boundSchema.value }, boundConnection.value).value : ""));
 
-// Reset the composer's database multi-select whenever the *namespace* changes.
+/** Scope a selection belongs to; see `resolveComposerDatabaseReset`. */
+const composerDatabaseScope = computed<AiComposerScope>(() => ({
+  conversationId: conversationId.value,
+  connectionId: boundConnectionId.value,
+  namespace: selectedNamespace.value,
+}));
+
+// Reset the composer's database multi-select when the *scope* moves: another
+// conversation, another connection, or (on schema-scoped engines such as Dameng)
+// another namespace.
 //
 // `selectedDatabases` is a single ref for the whole panel, and the key used to be
 // `connection:tab` — so switching to another conversation kept the previous one's
 // selection, i.e. the "bound database" leaked between chats (#9902). The
 // conversation id belongs in the key; the namespace keeps a fresh, unsaved chat
-// following the visible tab. A bound conversation's namespace no longer depends
-// on the visible tab, so switching tabs inside it no longer resets the selection.
-watch(
-  () => `${boundConnectionId.value}\u0000${boundDatabase.value}\u0000${boundSchema.value ?? ""}\u0000${conversationId.value}`,
-  () => {
-    const next = selectedNamespace.value ? [selectedNamespace.value] : [];
-    // A chip naming a database this namespace change just dropped out of the
-    // selection would be quoted in the message while the run refuses to read it
-    // (#11660) — the same rule the deselect handler applies, at the other place
-    // the selection changes. An unresolved namespace prunes nothing: the chip is
-    // inert and the request-time scope guard still refuses it.
-    if (next.length) removeMentionsOfDatabases(selectedDatabases.value.filter((database) => !next.includes(database)));
-    selectedDatabases.value = next;
-  },
-);
+// following the visible tab.
+//
+// A schema change on a database-scoped engine is deliberately NOT a scope change:
+// the schema belongs to the target database, and resetting here used to move the
+// chat back to the connection's default database (`postgres` on PostgreSQL) while
+// the picker still showed the user's choice (#12972).
+watch(composerDatabaseScope, (next, previous) => {
+  const reset = resolveComposerDatabaseReset(previous, next, selectedDatabases.value);
+  if (!reset) return;
+  // A chip naming a database this scope change just dropped out of the
+  // selection would be quoted in the message while the run refuses to read it
+  // (#11660) — the same rule the deselect handler applies, at the other place
+  // the selection changes. An unresolved namespace prunes nothing: the chip is
+  // inert and the request-time scope guard still refuses it.
+  if (reset.length) removeMentionsOfDatabases(selectedDatabases.value.filter((database) => !reset.includes(database)));
+  selectedDatabases.value = reset;
+});
 watch([dbSelectOptions, selectedNamespace], syncSelectedDatabases, { immediate: true });
 
 const showAiDatabaseSelector = computed(() => !!boundConnection.value && supportsAiAssistantContext(boundConnection.value.db_type));
@@ -2481,11 +2908,45 @@ const aiSchemaOptions = computed(() => {
   return getSchemaOptionsForDb(connection.id, aiSchemaDatabaseKey.value);
 });
 
+// A refresh that fails keeps the previous list on screen (#16628), so the picker
+// has to say that the list it shows is not the one the database just returned.
+const aiSchemaRefreshFailed = computed(() => {
+  const connection = boundConnection.value;
+  if (!connection) return false;
+  return !!getSchemaOptionsError(connection.id, aiSchemaDatabaseKey.value);
+});
+
 async function loadAiSchemas() {
   const connection = boundConnection.value;
   if (!connection || !showAiSchemaSelector.value) return;
-  await loadSchemaOptions(connection.id, aiSchemaDatabaseKey.value);
+  // Opening the picker is the user's explicit "show me the current schemas"
+  // signal. A list can go stale without a target change (CREATE SCHEMA in
+  // another client), so re-read it instead of trusting the shared cache
+  // (#16609).
+  await loadSchemaOptions(connection.id, aiSchemaDatabaseKey.value, true);
 }
+
+// #16609: the schema picker used to load only when it was opened, so a list
+// cached before the chat was retargeted (often just `public`) survived the
+// database switch and hid schemas created later in the new target. Follow the
+// editor toolbar's pattern and treat a target change as a metadata boundary:
+// force a fresh read for the new database instead of reusing the old answer.
+watch([boundConnectionId, aiSchemaDatabaseKey], ([connectionId, database], [previousConnectionId, previousDatabase]) => {
+  if (!connectionId || !database || !showAiSchemaSelector.value) return;
+  // Not `immediate`, so the first callback already carries a real previous
+  // binding. Only a move between two bound targets is a retarget: a binding
+  // arriving from empty (an unbound chat's first connection, or its first
+  // database) is the initial selection settling, and the picker reads that
+  // list when it is first opened.
+  const targetChanged = !!previousConnectionId && previousConnectionId === connectionId && !!previousDatabase && previousDatabase !== database;
+  const connectionChanged = !!previousConnectionId && previousConnectionId !== connectionId;
+  if (!targetChanged && !connectionChanged) return;
+  // Passive refresh, like the toolbar's prefetch: it is not a request to
+  // connect, so a connection the user closed in the sidebar stays closed. The
+  // picker re-reads when the user opens it.
+  if (connectionStore.isConnectionClosedByUser(connectionId)) return;
+  void loadSchemaOptions(connectionId, database, true).catch(() => {});
+});
 
 async function loadDatabases(connection = boundConnection.value): Promise<string[]> {
   if (!connection || !supportsAiAssistantContext(connection.db_type)) return [];
@@ -2525,7 +2986,7 @@ async function changeConnection(connectionId: string) {
     }
   } catch (e: unknown) {
     const message = e instanceof Error ? e.message : String(e);
-    toast(t("connection.connectFailed", { message: translateBackendError(t, message) }), 5000);
+    toast(t("connection.connectFailed", { message: appendConnectionErrorHints(conn, translateBackendError(t, message), t) }), 5000);
   }
   await rebindConversation(conn, database, schema);
 }
@@ -2795,15 +3256,24 @@ function parseExplainFromData(explainData: unknown, dbType: string): ParsedExpla
 }
 
 /** Sends the user's answer for a pending plugin tool approval back to the run that asked. */
+const cancelledToolApprovalSessions = new Set<string>();
+function cancelToolApprovals(sessionId: string, transcript = messages.value) {
+  if (!sessionId) return;
+  cancelledToolApprovalSessions.add(sessionId);
+  cancelSessionToolApprovals(transcript, sessionId);
+}
+
 async function resolveToolApproval(step: AiAgentStepItem, approved: boolean) {
   const approval = step.approval;
-  if (!approval || approval.status !== "pending") return;
+  if (!approval || approval.status !== "pending" || cancelledToolApprovalSessions.has(approval.sessionId)) return;
   approval.status = "submitting";
   try {
     // The final status arrives with `tool_approval_resolved`; `false` means
     // the run stopped waiting (timed out, cancelled, or app restarted).
-    if (!(await resolveAiToolApproval(approval.sessionId, approval.approvalId, approved))) approval.status = "expired";
+    const accepted = await resolveAiToolApproval(approval.sessionId, approval.approvalId, approved);
+    if (!accepted && !cancelledToolApprovalSessions.has(approval.sessionId)) approval.status = "expired";
   } catch (error) {
+    if (cancelledToolApprovalSessions.has(approval.sessionId)) return;
     approval.status = "pending";
     toast(t("ai.toolApproval.answerFailed", { message: error instanceof Error ? error.message : String(error) }), 5000);
   }
@@ -3419,6 +3889,7 @@ async function openMessageMention(mention: AiMessageMention) {
     if (mention.kind === "sqlFile") {
       const file = await savedSqlStore.ensureFileContent(mention.id);
       if (file) {
+        await refreshSavedSqlEditorPositions();
         const tabId = queryStore.openSavedSql(file);
         connectionStore.activeConnectionId = queryStore.tabs.find((tab) => tab.id === tabId)?.connectionId ?? file.connectionId;
       }
@@ -3804,10 +4275,12 @@ function queueAttachmentFiles(files: File[], expectedEpoch = attachmentDraftEpoc
 }
 
 function onPromptPaste(event: ClipboardEvent) {
-  const images = Array.from(event.clipboardData?.files || []).filter(isImageAttachment);
-  if (!images.length || isGenerating.value) return;
+  // A file-manager paste carries the selected files (SQL scripts included);
+  // text-only pastes have no files and keep the editor's normal behavior.
+  const files = Array.from(event.clipboardData?.files || []);
+  if (!files.length || isGenerating.value) return;
   event.preventDefault();
-  void queueAttachmentFiles(images);
+  void queueAttachmentFiles(files);
 }
 
 function hasDraggedFiles(event: DragEvent): boolean {
@@ -4014,6 +4487,10 @@ async function send() {
   const connection = runBinding.connectionId ? connectionStore.getConfig(runBinding.connectionId) : undefined;
   const tab = runPluginContext ? undefined : aiContextTargetFor(runBinding, props.tab);
   const runSourceName = connection?.name ?? runPluginContext?.pluginName ?? "";
+  // Plugin attachments freeze with the run target (#13978): changing the chip
+  // while this request is in flight must not widen the tool surface it was sent
+  // with, exactly like a mid-run rebind cannot move its SQL target.
+  const runPluginConnectionIds = effectivePluginConnectionIds(runBinding.connectionId, auto ? auto.conversationId : conversationId.value);
   if (!runPluginContext && (!connection || !tab)) {
     clearPendingWriteGrant();
     return;
@@ -4023,6 +4500,11 @@ async function send() {
   // A background auto-send has no composer of its own, so it runs on the
   // conversation's own database.
   const runDatabases = connection && tab && resolveAiNamespaceSelection(tab, connection).kind === "database" ? (auto || confirmationRetargets ? [runBinding.database] : [...selectedDatabases.value]) : [];
+  // Keep the submitted SQL paired with `text` even if another external fix
+  // replaces the composer while skills or prompt templates are loading.
+  // Like other composer context, selections cannot cross a confirmation target.
+  const selectionContexts = auto || confirmationRetargets ? [] : [...selectedEditorSelections.value];
+  const composerSelectionIds = new Set(selectedEditorSelections.value.map((selection) => selection.id));
   const activeConfig = activeFullConfig.value;
   if (!activeConfig) {
     clearPendingWriteGrant();
@@ -4068,6 +4550,9 @@ async function send() {
     // later). Without this the first snapshot of a picker-touched new chat would
     // persist no selection at all (#12075 R4).
     migrateUnsavedPickerSelection(conversationId.value);
+    // The minted id owns the draft's plugin attachments from this tick on, so a
+    // toggle during the first save cannot land in the draft slot and be lost.
+    migrateUnsavedPluginAttachments(conversationId.value);
   }
   const runConversationId = auto ? auto.conversationId : conversationId.value;
   const runMessages = auto ? auto.messages : messages.value;
@@ -4259,9 +4744,6 @@ async function send() {
   const selectedSqlFiles = auto || confirmationRetargets || runPluginContext ? [] : [...selectedSqlFileMentions.value];
   const csvAttachments = auto || confirmationRetargets ? [] : [...selectedCsvAttachments.value];
   const imageAttachments = auto || confirmationRetargets ? [] : [...selectedImageAttachments.value];
-  // A selection describes the namespace the user picked it in, so it is dropped
-  // exactly like the other composer context when the run targets another one.
-  const selectionContexts = auto || confirmationRetargets ? [] : [...selectedEditorSelections.value];
   const mentionedTables = [...selectedTableMentions, ...parseAiTableMentions(text, runDatabases)];
   const modelInstruction = buildAiModelInstruction({
     tableMentionRaws: selectedTableMentions.map((mention) => mention.raw),
@@ -4287,12 +4769,15 @@ async function send() {
     }
     historyIndex.value = -1;
     draftBeforeHistory.value = "";
-    prompt.value = "";
+    // Consume only this send's selections. A later fix stays staged with its
+    // error, including when both failures have the same error text.
+    const pendingSelections = selectedEditorSelections.value.filter((selection) => !composerSelectionIds.has(selection.id));
+    if (prompt.value.trim() === text && pendingSelections.length === 0) prompt.value = "";
     selectedMentions.value = [];
     selectedSqlFileMentions.value = [];
     selectedCsvAttachments.value = [];
     selectedImageAttachments.value = [];
-    selectedEditorSelections.value = [];
+    selectedEditorSelections.value = pendingSelections;
   }
   if (autoSendVisible) scrollToBottom({ force: true });
 
@@ -4522,12 +5007,10 @@ async function send() {
         else appendAssistantReasoning(assistantIdx, event.delta);
       }
       if (event.type === "output_truncated") {
-        // The provider cut the answer off at its output limit; without this the card
-        // would look like a finished reply. Appended in the user's own locale, like
-        // every other string the panel writes.
-        const notice = `\n\n[${t("ai.outputTruncated")}]`;
-        if (detachedDeltaBuffer) detachedDeltaBuffer.appendText(assistantIdx, notice);
-        else appendAssistantDelta(assistantIdx, notice);
+        // Keep UI notices out of model history and unfinished Markdown fences.
+        // `kind` already survives conversation snapshots and reloads.
+        const msg = runMessages[assistantIdx];
+        if (msg) msg.kind = "outputTruncated";
       }
       if (event.type === "agent_end") {
         // End the card's "思考过程" spinner at the terminal event rather than
@@ -4572,8 +5055,8 @@ async function send() {
         }
       }
       // A plugin tool call waits for (or got) the user's approval: keep the
-      // state on the tool card so the answer buttons live next to the call.
-      if (event.type === "tool_approval_required" || event.type === "tool_approval_resolved") {
+      // state on the tool step; pending decisions are docked above the composer.
+      if ((event.type === "tool_approval_required" || event.type === "tool_approval_resolved") && !cancelledToolApprovalSessions.has(sessionId)) {
         const msg = runMessages[assistantIdx];
         if (msg?.agentSteps) {
           const key = toolCallStepKey(event.tool_call_id, agentEvents.length - 1, "tool_call_start");
@@ -4620,6 +5103,7 @@ async function send() {
           context,
           inlineImages: imageAttachments.map(({ mediaType, data }) => ({ mediaType, data })),
           allowSkills,
+          pluginConnectionIds: runPluginConnectionIds,
         },
         history,
         onEvent,
@@ -4642,13 +5126,14 @@ async function send() {
       // paying for buildAiContext() too; it can do real backend/schema work that
       // would be entirely wasted on an already-abandoned request.
       if (!generationCanContinue()) return;
-      const requestDatabase = runDatabases[0] ?? tab.database;
+      // The run's primary database is the chat's execution target (the picker's
+      // "target"), not the first database in the context selection: the model
+      // must answer for the database its SQL will actually run on (#12972).
+      const requestDatabase = tab.database;
       const context = await buildAiContext(
-        {
-          ...tab,
-          database: requestDatabase,
-          schema: runDatabases.length > 1 || requestDatabase !== tab.database ? undefined : tab.schema,
-        },
+        // The schema belongs to the target database; extra context databases must
+        // not drop it — they are only readable alongside the target.
+        { ...tab, database: requestDatabase },
         connection,
         {
           databases: runDatabases,
@@ -4656,6 +5141,7 @@ async function send() {
           sqlFiles,
           csvFiles: csvAttachments,
           selections: selectionContexts,
+          includeQueryResult: settings.includeQueryResult,
         },
       );
       context.selectedDatabases = runDatabases;
@@ -4687,6 +5173,7 @@ async function send() {
           confirmedDatabase: confirmedTargetDb,
           confirmedSchema: confirmedTargetSchema,
           allowSkills,
+          pluginConnectionIds: runPluginConnectionIds,
         },
         history,
         onEvent,
@@ -4705,6 +5192,7 @@ async function send() {
       if (msg) {
         msg.content = `${t("ai.requestFailed")}\n\n${translateBackendError(t, message)}`;
         msg.failed = true;
+        if (msg.kind === "outputTruncated") msg.kind = undefined;
       }
       if (detachedRun) finishDesktopAiRun(detachedRun, "failed");
     }
@@ -4987,6 +5475,8 @@ function releaseDeletedRunSlot(run: DesktopAiRunRuntime<ChatMessage>) {
  *  force-finalized so the queue can never wedge. */
 async function stopDesktopAiRun(run: DesktopAiRunRuntime<ChatMessage>) {
   run.cancelRequested = true;
+  for (const sessionId of run.sessionIds) cancelToolApprovals(sessionId, run.messages);
+  cancelToolApprovals(run.currentSessionId, run.messages);
   if (run.status === "queued") {
     // Never admitted: no backend session and no slot - finalize immediately.
     cancelQueuedDesktopAiRun(run);
@@ -5033,6 +5523,7 @@ async function stopDesktopAiRun(run: DesktopAiRunRuntime<ChatMessage>) {
 }
 
 async function cancelStream() {
+  cancelToolApprovals(currentSessionId.value);
   // User explicitly requested stop — reflect it in the status line (phase=cancelling)
   // so it reads "正在取消…" while the backend cancellation is still settling.
   if (isGenerating.value) {
@@ -5115,6 +5606,7 @@ function abandonInFlightRequest(alreadyCancelledSessionId?: string) {
   // they can't write into the array this call is about to replace. See
   // lib/ai/aiGenerationGuard.ts.
   const sessionId = currentSessionId.value;
+  cancelToolApprovals(sessionId);
   aiGenerationGuard.invalidate();
   isGenerating.value = false;
   currentSessionId.value = "";
@@ -5476,6 +5968,9 @@ function buildConversationSnapshot(targetConversationId: string, targetMessages:
     }
   }
   const loadedSkillIdsForSnapshot = conversationLoadedSkillIds.get(targetConversationId) ?? [];
+  // The live map wins over the record: a toggle can land after this snapshot's
+  // arguments were read but before it is saved.
+  const pluginConnectionIdsForSnapshot = conversationPluginConnectionIds.get(targetConversationId) ?? existingConversation?.pluginConnectionIds ?? [];
   return {
     id: targetConversationId,
     title: first?.pluginContext?.title || renamedConversationTitles.get(targetConversationId) || existingConversation?.title || (first ? messageTitle(first).slice(0, 50) : "Untitled"),
@@ -5518,6 +6013,14 @@ function buildConversationSnapshot(targetConversationId: string, targetMessages:
     // so a vector-DB or disconnected-plugin chat cannot have its degraded
     // combination written back over the user's own choice (R9).
     ...pickerSnapshotFor(targetConversationId),
+    // Plugin attachments are user-scoped, not run-scoped: a streaming snapshot
+    // must never overwrite them.
+    ...(pluginConnectionIdsForSnapshot.length ? { pluginConnectionIds: [...pluginConnectionIdsForSnapshot] } : {}),
+    // This path rebuilds the record field by field, so the pin must be carried
+    // explicitly — a normal send would otherwise silently unpin a conversation
+    // (#14226). It comes from the CONFIRMED map, so a snapshot can never persist
+    // a pin whose own write has not succeeded yet.
+    ...pinForSnapshot(targetConversationId),
     createdAt,
     updatedAt: new Date().toISOString(),
   };
@@ -5567,11 +6070,37 @@ const runSnapshotScheduler = createDesktopAiRunSnapshotScheduler<ChatMessage>({
   intervalMs: RUN_SNAPSHOT_PERSIST_INTERVAL_MS,
 });
 
+function sameIdList(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((id, index) => id === right[index]);
+}
+
 function syncPersistedConversation(conversation: AiConversation) {
-  const index = conversations.value.findIndex((item) => item.id === conversation.id);
-  if (index >= 0) conversations.value.splice(index, 1, conversation);
-  else conversations.value.unshift(conversation);
-  conversations.value.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+  // A snapshot can be built before the latest attachment toggle and resolve
+  // after it. Keep the live list in the record and write it back, so neither the
+  // next load nor the disk copy resurrects the pre-toggle selection.
+  const livePluginConnectionIds = conversationPluginConnectionIds.get(conversation.id);
+  const merged = livePluginConnectionIds === undefined || sameIdList(livePluginConnectionIds, conversation.pluginConnectionIds ?? []) ? conversation : { ...conversation, pluginConnectionIds: [...livePluginConnectionIds] };
+  const index = conversations.value.findIndex((item) => item.id === merged.id);
+  if (index >= 0) {
+    // A content snapshot owns content fields only. Its pin fields were captured
+    // when the snapshot was BUILT — a pin write or a reload that adopted the
+    // disk value can have moved on since — so the live row's pin fields are kept
+    // (#14226 review). This also holds while a pin write is in flight: the
+    // optimistic value is already on the row.
+    const { pinned, pinnedAt } = conversations.value[index];
+    conversations.value.splice(index, 1, { ...merged, pinned, pinnedAt });
+  } else {
+    conversations.value.unshift(merged);
+  }
+  // Same comparator the backend uses, so a save never reshuffles the list into
+  // an order the next load would contradict (#14226).
+  conversations.value = sortAiConversations(conversations.value);
+  if (merged !== conversation) {
+    // Patch only the attachment column: re-saving this older snapshot would
+    // write its stale transcript and title over whatever landed since. The same
+    // failure handling (and one retry) as a user click applies here.
+    persistPluginAttachmentIdsWithFeedback(merged.id, livePluginConnectionIds ?? []);
+  }
 }
 
 /** Re-registers a persisted run at startup. `extra` overrides the transcript
@@ -5621,6 +6150,10 @@ function extractRecoverableDraft(messages: ChatMessage[]): { draft: string; mess
  *  the run, and the conversation transcript without the unsent user message. */
 async function persistPendingInputRecovery(conversation: AiConversation, messages: ChatMessage[], run: AiRun, updatedAt: string) {
   const first = messages.find((m) => m.role === "user" && m.kind !== "contextSummary");
+  // This path rewrites the whole record, so it must carry the plugin
+  // attachments forward too: the live map is still cold at startup, so the
+  // stored list is the source unless a toggle has already happened this session.
+  const pluginConnectionIds = conversationPluginConnectionIds.get(conversation.id) ?? conversation.pluginConnectionIds ?? [];
   const snapshot: AiConversation = {
     id: conversation.id,
     // Same title precedence as buildConversationSnapshot(): a recovered run
@@ -5654,6 +6187,11 @@ async function persistPendingInputRecovery(conversation: AiConversation, message
     // (#12075): this path rewrites the whole record, so the values come from the
     // same raw source as `buildConversationSnapshot` (never `effective`).
     ...pickerSnapshotFor(conversation.id),
+    ...(pluginConnectionIds.length ? { pluginConnectionIds: [...pluginConnectionIds] } : {}),
+    // Recovery rewrites the whole record too; dropping the pin here would
+    // unpin the conversation on the next restart (#14226). Confirmed state only,
+    // same reason as `buildConversationSnapshot`.
+    ...pinForSnapshot(conversation.id),
     createdAt: conversation.createdAt,
     updatedAt,
   };
@@ -5672,13 +6210,59 @@ async function persistConversation() {
   await persistConversationSnapshot(conversationId.value, messages.value, pluginContext.value?.pluginName ?? connection?.name ?? "", pluginContext.value ? "" : binding.database, new Date().toISOString(), binding);
 }
 
+/** Reconciles a freshly LOADED list with pin writes the query could not see (#14226 review).
+ *
+ *  `loadAiConversations()` answers what was on disk when its query ran. Two cases
+ *  must win over that answer: a write still in flight (the user is looking at the
+ *  optimistic value) and a write that finished after this load started (the disk
+ *  answer predates it). Every other row adopts the disk value — a pin changed by
+ *  another window or client must reach this one — and its cached entries are
+ *  retired, so that cache can never mask a later external change either. */
+function reconcileLoadedPins(list: AiConversation[], seqAtLoad: number): AiConversation[] {
+  if (!list.length) return list;
+  let overlaid = false;
+  const merged = list.map((conversation) => {
+    const id = conversation.id;
+    const pending = pendingPinTokens.has(id);
+    if (!pending && (pinMutationSeqs.get(id) ?? -1) <= seqAtLoad) {
+      confirmedPins.delete(id);
+      displayedPins.delete(id);
+      return conversation;
+    }
+    const pin = displayedPins.get(id) ?? confirmedPins.get(id);
+    if (!pin) return conversation;
+    overlaid = true;
+    return { ...conversation, pinned: pin.pinned, pinnedAt: pin.pinnedAt };
+  });
+  return overlaid ? sortAiConversations(merged) : merged;
+}
+
+/** Generation of the newest history load (#14226 review). History loads can
+ *  overlap (popover open racing the mount), and responses can arrive out of
+ *  order: a stale answer must neither replace the list nor retire pin caches,
+ *  or it would undo the newer snapshot AND the writes in between. */
+let conversationLoadGeneration = 0;
+
+/** One history load for both entry points (popover open, mount), so the pin
+ *  reconciliation can never diverge between them. */
+async function reloadConversationList(): Promise<void> {
+  const generation = ++conversationLoadGeneration;
+  // Capture the stamp BEFORE the request: anything that finishes later may be
+  // missing from this answer.
+  const seqAtLoad = pinMutationSeq;
+  const list = await loadAiConversations().catch(() => []);
+  // Superseded by a newer request: it owns the list and the cache cleanup now.
+  if (generation !== conversationLoadGeneration) return;
+  conversations.value = reconcileLoadedPins(list, seqAtLoad);
+}
+
 async function setConversationListOpen(open: boolean) {
   showConversationList.value = open;
   if (open) {
     conversationSearchQuery.value = "";
     await nextTick();
     conversationSearchInput.value?.focus();
-    conversations.value = await loadAiConversations().catch(() => []);
+    await reloadConversationList();
   }
 }
 
@@ -5693,6 +6277,155 @@ function cancelRenameConversation() {
   renamingConversationId.value = null;
   renamingConversationTitle.value = "";
 }
+
+/**
+ * The pin state each conversation is known to have ON DISK (#14226).
+ *
+ * Three jobs. It is the rollback target when a pin write fails (a click's own
+ * "before" value can already be an unpersisted optimistic value from an earlier
+ * failed click), it is what every whole-record writer — `buildConversationSnapshot`
+ * and `persistPendingInputRecovery` — puts in a snapshot, so a run-snapshot flush
+ * can never persist a pin whose own write has not succeeded yet, and a reload
+ * re-applies it for a write that landed after that reload's query ran. Entries
+ * are dropped once a later read has become the source of truth, so this cache
+ * never masks a pin changed by another window.
+ */
+const confirmedPins = new Map<string, { pinned: boolean; pinnedAt?: string }>();
+/** The OPTIMISTIC pin of a write still in flight, per conversation (#14226
+ *  review). Unlike `confirmedPins` it never outlives its write: retired on
+ *  success (disk carries the value now) and on failure (the confirmed value
+ *  takes over). Keeping it short-lived is what lets a reload adopt an external
+ *  change instead of re-asserting an old local one. */
+const displayedPins = new Map<string, { pinned: boolean; pinnedAt?: string }>();
+/** The pin write currently shown optimistically, per conversation. A click token
+ *  is what lets a failed write roll back ONLY its own pin: a newer click owns a
+ *  different token, so it is left alone. */
+const pendingPinTokens = new Map<string, symbol>();
+/** Serializes pin writes per conversation: rapid pin/unpin clicks must reach
+ *  disk in click order, or the slower earlier write finishes last and wins. */
+const pinWriteChains = new Map<string, Promise<void>>();
+/** Ordering stamp of the last FINISHED pin write per conversation, plus the
+ *  counter it comes from. A load captures the counter when its request starts;
+ *  a write whose stamp is newer may be missing from that answer. */
+let pinMutationSeq = 0;
+const pinMutationSeqs = new Map<string, number>();
+
+/** The pin to put in a persisted snapshot: the last confirmed value, never the
+ *  optimistic one. */
+function pinForSnapshot(id: string): { pinned: boolean; pinnedAt?: string } {
+  const confirmed = confirmedPins.get(id);
+  if (confirmed) return confirmed;
+  const existing = conversations.value.find((item) => item.id === id);
+  return { pinned: existing?.pinned ?? false, pinnedAt: existing?.pinnedAt };
+}
+
+/** Rewrites the pin fields of one list entry in place, leaving every other
+ *  field — notably the transcript a run-snapshot flush just synced — untouched. */
+function applyConversationPin(id: string, pinned: boolean, pinnedAt: string | undefined) {
+  const index = conversations.value.findIndex((item) => item.id === id);
+  if (index < 0) return;
+  conversations.value.splice(index, 1, { ...conversations.value[index], pinned, pinnedAt });
+  conversations.value = sortAiConversations(conversations.value);
+}
+
+/** Shows the optimistic pin of a write that is now in flight, and records it as
+ *  pending so list rewrites keep showing it until the write settles. */
+function showPendingConversationPin(id: string, pinned: boolean, pinnedAt: string | undefined) {
+  displayedPins.set(id, { pinned, pinnedAt });
+  applyConversationPin(id, pinned, pinnedAt);
+}
+
+/** One pin write. Runs only inside the conversation's chain. */
+async function writeConversationPin(id: string, pinned: boolean, pinnedAt: string | undefined, token: symbol) {
+  try {
+    // Flush the run's throttled snapshot BEFORE the pin write. The snapshot is
+    // built from `pinForSnapshot`, so it persists the OLD pin: the new one only
+    // ever lands through this call, which is what keeps a failed pin off disk.
+    // Ordering still matters — an earlier snapshot landing after this one would
+    // revert the column.
+    const activeRun = desktopAiRun<ChatMessage>(id);
+    if (activeRun) await runSnapshotScheduler.save(activeRun);
+    // The flush ends with `syncPersistedConversation`, which re-applies the
+    // optimistic pin — so the row still shows this click's value here.
+    // Column-only write: never rewrites `messages_json` / `updated_at` from a
+    // record that a streaming snapshot may already have superseded.
+    const persisted = await saveAiConversationPin(id, pinned, pinnedAt);
+    // Only an explicit `false` means the row is gone; a transport that predates
+    // this result must not make the UI drop a row it cannot judge.
+    if (persisted === false) {
+      // The row no longer exists (deleted or pruned while the click was in
+      // flight). Confirming the pin would leave the list showing a value no
+      // record carries, so the stale row is dropped instead — never re-inserted,
+      // which is what keeps a pin write from resurrecting a deleted conversation.
+      if (pendingPinTokens.get(id) === token) {
+        pendingPinTokens.delete(id);
+        confirmedPins.delete(id);
+        displayedPins.delete(id);
+        pinMutationSeqs.delete(id);
+        conversations.value = conversations.value.filter((item) => item.id !== id);
+      }
+      return;
+    }
+    confirmedPins.set(id, { pinned, pinnedAt });
+    pinMutationSeqs.set(id, ++pinMutationSeq);
+    // Only this click's display value is retired; a newer click owns its own.
+    if (pendingPinTokens.get(id) === token) {
+      pendingPinTokens.delete(id);
+      // The write is on disk, so the optimistic entry has served its purpose; a
+      // later reload must adopt whatever disk says from here on.
+      displayedPins.delete(id);
+    }
+  } catch {
+    // Roll back to the last CONFIRMED state, not to the value this click saw:
+    // two failed clicks in a row would otherwise restore the first click's
+    // never-persisted optimistic value.
+    if (pendingPinTokens.get(id) === token) {
+      pendingPinTokens.delete(id);
+      const confirmed = confirmedPins.get(id) ?? { pinned: false, pinnedAt: undefined };
+      displayedPins.delete(id);
+      applyConversationPin(id, confirmed.pinned, confirmed.pinnedAt);
+      pinMutationSeqs.set(id, ++pinMutationSeq);
+      toast(t("ai.conversationPinFailed"), 5000);
+    }
+  }
+}
+
+/** Pins or unpins a conversation in the history list (#14226).
+ *
+ *  Optimistic like `commitRenameConversation`: the row moves immediately and a
+ *  failed write restores the last confirmed pin.
+ *
+ *  `pinnedAt` records the last pin-STATE change, pin or unpin. The backend uses it
+ *  (together with `updatedAt`) as the eviction order, which is what keeps a
+ *  conversation the user just unpinned from being the next one deleted.
+ *
+ *  Takes an ID, not the row object: the toggle target is read from the live
+ *  list entry. A row object captured by the click handler is stale until Vue
+ *  re-renders, so two clicks in the same tick would both compute the same
+ *  target and the second would be a no-op. */
+async function toggleConversationPin(id: string) {
+  const current = conversations.value.find((item) => item.id === id);
+  if (!current) return;
+  const pinned = !current.pinned;
+  // Seed the confirmed baseline from the list only when nothing is in flight for
+  // this conversation: a pending token means the list already holds an
+  // unconfirmed value.
+  if (!confirmedPins.has(id) && !pendingPinTokens.has(id)) {
+    confirmedPins.set(id, { pinned: current.pinned ?? false, pinnedAt: current.pinnedAt });
+  }
+  const pinnedAt = new Date().toISOString();
+  const token = Symbol(id);
+  pendingPinTokens.set(id, token);
+  showPendingConversationPin(id, pinned, pinnedAt);
+
+  const chain = (pinWriteChains.get(id) ?? Promise.resolve()).then(() => writeConversationPin(id, pinned, pinnedAt, token));
+  pinWriteChains.set(id, chain);
+  try {
+    await chain;
+  } finally {
+    if (pinWriteChains.get(id) === chain) pinWriteChains.delete(id);
+  }
+}
 async function commitRenameConversation(conv: AiConversation) {
   const title = renamingConversationTitle.value.trim().slice(0, 50);
   if (!title || title === conv.title) return cancelRenameConversation();
@@ -5705,8 +6438,15 @@ async function commitRenameConversation(conv: AiConversation) {
     // during the await window cannot persist the previous title over it.
     renamedConversationTitles.set(conv.id, title);
     await saveAiConversation(updated);
-    const i = conversations.value.findIndex((item) => item.id === conv.id);
-    if (i >= 0) conversations.value[i] = updated;
+    // Merge only the fields this rename owns. Assigning `updated` wholesale
+    // would revert a pin — or a transcript a run-snapshot flush synced — that
+    // changed while the save was in flight (#14226 review).
+    const index = conversations.value.findIndex((item) => item.id === conv.id);
+    if (index >= 0) {
+      conversations.value.splice(index, 1, { ...conversations.value[index], title, updatedAt: updated.updatedAt });
+      // A rename bumps `updatedAt`, so re-apply the shared backend order.
+      conversations.value = sortAiConversations(conversations.value);
+    }
   } catch {
     // Save failed: retract the claim so the header, the history row and the
     // persisted record all stay on the old title until a rename succeeds.
@@ -5897,6 +6637,17 @@ async function performDeleteConversation(id: string) {
   conversationSkillHintSeen.delete(id);
   // Its picker selection goes with it too (#12075): the id can never come back.
   conversationPickerSelections.delete(id);
+  // Its plugin attachments too: a live entry outranks the stored record, so a
+  // stale one would shadow whatever a future load of this id carries.
+  conversationPluginConnectionIds.delete(id);
+  // Its pin state goes with it (#14226): the id can never come back, and a stale
+  // entry would make a future conversation that reused the id start out showing
+  // a pin that is not on disk.
+  confirmedPins.delete(id);
+  displayedPins.delete(id);
+  pendingPinTokens.delete(id);
+  pinWriteChains.delete(id);
+  pinMutationSeqs.delete(id);
   await deleteConversationWithCancellation({
     id,
     currentConversationId: () => conversationId.value,
@@ -5956,6 +6707,7 @@ function queueInput() {
     // reason as `send()`, #12075 R4). Only on a mint: moving it for an id that
     // already has a record is exactly what must not happen.
     migrateUnsavedPickerSelection(conversationId.value);
+    migrateUnsavedPluginAttachments(conversationId.value);
   }
   queuedInputs.set(conversationId.value, { text, mode: assistantMode.value, action: activeAction.value });
   prompt.value = "";
@@ -6003,7 +6755,12 @@ async function stopConversationRun(convId: string) {
  *  assistant text/reasoning/tool results it produced (parent PRD §7). */
 function retryConversationRun(convId: string) {
   const run = backgroundAiRunsEnabled ? desktopAiRun<ChatMessage>(convId) : undefined;
-  const history = run?.messages ?? chatMessagesFromConversation(conversations.value.find((c) => c.id === convId) ?? conversations.value[0]);
+  const stored = conversations.value.find((c) => c.id === convId);
+  // No fallback to index 0: with pinning (#14226) the head of the list is no
+  // longer necessarily the newest conversation, and retrying with another
+  // conversation's transcript would send the wrong history.
+  if (!run && !stored) return;
+  const history = run?.messages ?? chatMessagesFromConversation(stored!);
   let lastUserIdx = -1;
   for (let i = history.length - 1; i >= 0; i--) {
     const m = history[i];
@@ -6064,7 +6821,9 @@ onMounted(async () => {
     }
   }
 
-  conversations.value = await loadAiConversations().catch(() => []);
+  // Same merge as the popover reload (#14226): a harmless no-op on a fresh mount,
+  // but the two load sites must not diverge.
+  await reloadConversationList();
   // Restore per-conversation queued "send later" inputs (parent PRD §5) — they
   // are persisted with the conversation and must surface again after a restart.
   // The queued mode/action belong to the conversation that queued them, not to
@@ -6234,7 +6993,8 @@ async function applyResponsiveControlMeasurement(panel: HTMLElement, panelWidth:
 
   const contextRow = panel.querySelector<HTMLElement>("[data-ai-composer-context-row]");
   const actionRow = panel.querySelector<HTMLElement>("[data-ai-composer-actions]");
-  const contextOverflow = hasHorizontalOverflow(contextRow) || hasOverflowingLabel(contextRow, ".ai-template-selector-label, .ai-skills-selector-label");
+  // Context fields wrap as complete controls; truncated names are intentional.
+  const contextOverflow = hasHorizontalOverflow(contextRow);
 
   compactContextControls.value = contextOverflow;
   if (actionControlsOverflow(actionRow)) {
@@ -6482,6 +7242,9 @@ function openExternalContext(request: AiExternalContextRequest) {
   }
   applyDraftBinding(plan.binding);
   if (!plan.binding.connectionId && request.unresolvedKey) toast(t(request.unresolvedKey), 5000);
+  // An explicit failed result replaces staged SQL selections, including a
+  // previous failed query. It must not be dropped by a full selection budget.
+  if (request.action === "fix" && request.selections?.some((selection) => selection.source === "query-error")) selectedEditorSelections.value = [];
   for (const selection of request.selections ?? []) {
     const budgetError = selectionContextBudgetError(selectedEditorSelections.value);
     if (budgetError) {
@@ -6550,7 +7313,14 @@ function focusSearch(): boolean {
   return true;
 }
 
-defineExpose({ openPluginConversation, openExternalContext, triggerAction, clearContextReferences, selectConversationById, focusSearch, reportAiSqlAction });
+async function prepareForWindowClose() {
+  if (backgroundAiRunsEnabled) return;
+  flushAssistantDeltas();
+  if (isGenerating.value) abandonInFlightRequest();
+  await persistConversation();
+}
+
+defineExpose({ openPluginConversation, openExternalContext, triggerAction, clearContextReferences, selectConversationById, focusSearch, reportAiSqlAction, prepareForWindowClose });
 
 const messageRenderer = computed(() => {
   const appearance = aiCodeAppearance.value;
@@ -6640,73 +7410,89 @@ async function openExternalUrl(url: string) {
             {{ t("history.emptyConversationSearch") }}
           </div>
           <div v-else class="max-h-64 overflow-auto p-1">
-            <div v-for="conv in filteredConversations" :key="conv.id" class="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-muted" :class="{ 'bg-muted': conv.id === conversationId }" @click="selectConversation(conv)">
-              <input
-                v-if="renamingConversationId === conv.id"
-                :ref="
-                  (element) => {
-                    renamingConversationInput = element as HTMLInputElement | null;
-                  }
-                "
-                v-model="renamingConversationTitle"
-                class="min-w-0 flex-1 rounded border bg-background px-1 py-0.5 text-xs"
-                @click.stop
-                @keydown.enter.stop.prevent="commitRenameConversation(conv)"
-                @keydown.esc.stop.prevent="cancelRenameConversation"
-                @blur="commitRenameConversation(conv)"
-              />
-              <!-- The bound connection belongs on the row: a conversation keeps
+            <template v-for="group in conversationGroups" :key="group.key">
+              <div v-if="group.label" class="px-2 pb-0.5 pt-1.5 text-[10px] font-medium text-muted-foreground/70" data-ai-conversation-group>{{ group.label }}</div>
+              <div v-for="conv in group.rows" :key="conv.id" class="flex min-w-0 cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-xs hover:bg-muted" :class="{ 'bg-muted': conv.id === conversationId }" @click="selectConversation(conv)">
+                <input
+                  v-if="renamingConversationId === conv.id"
+                  :ref="
+                    (element) => {
+                      renamingConversationInput = element as HTMLInputElement | null;
+                    }
+                  "
+                  v-model="renamingConversationTitle"
+                  class="min-w-0 flex-1 rounded border bg-background px-1 py-0.5 text-xs"
+                  @click.stop
+                  @keydown.enter.stop.prevent="commitRenameConversation(conv)"
+                  @keydown.esc.stop.prevent="cancelRenameConversation"
+                  @blur="commitRenameConversation(conv)"
+                />
+                <!-- The bound connection belongs on the row: a conversation keeps
                    its own database (#9902), so which one it talks to must be
                    readable without opening it. `isConnectionMissing` marks a
                    binding whose connection was deleted or renamed away. -->
-              <span v-else class="min-w-0 flex-1">
-                <span class="block truncate" :title="conv.title">{{ conv.title }}</span>
-                <span v-if="conv.connectionName" class="block truncate text-[10px]" :class="conversationRowDetail(conv).connectionMissing ? 'text-destructive/80' : 'text-muted-foreground/70'">{{ conv.connectionName }}</span>
-              </span>
-              <button v-if="renamingConversationId !== conv.id" type="button" class="shrink-0 rounded p-0.5 text-muted-foreground hover:text-foreground" :title="t('ai.renameConversation')" @click.stop="startRenameConversation(conv)"><Pencil class="h-3 w-3" /></button>
-              <span v-if="conversationRowDetail(conv).hasQueuedInput" class="shrink-0 rounded border border-primary/40 bg-primary/10 px-1 py-px text-[10px] text-primary" :aria-label="t('ai.rowQueuedInput')" :title="t('ai.rowQueuedInput')">{{ t("ai.rowQueuedInput") }}</span>
-              <span v-if="conversationRowDetail(conv).status === 'preparing' || conversationRowDetail(conv).status === 'running'" class="flex min-w-0 shrink-0 items-center gap-1 text-muted-foreground" :aria-label="t('ai.runStatusRunning')" :title="t('ai.runStatusRunning')">
-                <Loader2 class="h-3 w-3 shrink-0 animate-spin" />
-                <span class="hidden truncate min-[430px]:inline">{{ conversationRowDetail(conv).phaseText ?? t("ai.runStatusRunning") }}</span>
-                <span v-if="conversationRowDetail(conv).elapsedSeconds !== null" class="shrink-0 tabular-nums text-muted-foreground/70">{{ formatRunElapsed(conversationRowDetail(conv).elapsedSeconds) }}</span>
-                <button class="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-destructive" :title="t('ai.stopGenerating')" :aria-label="t('ai.stopGenerating')" @click.stop="stopConversationRun(conv.id)">
-                  <Square class="h-3 w-3" />
+                <span v-else class="min-w-0 flex-1">
+                  <span class="block truncate" :title="conv.title">{{ conv.title }}</span>
+                  <span v-if="conv.connectionName" class="block truncate text-[10px]" :class="conversationRowDetail(conv).connectionMissing ? 'text-destructive/80' : 'text-muted-foreground/70'">{{ conv.connectionName }}</span>
+                </span>
+                <button
+                  v-if="renamingConversationId !== conv.id"
+                  type="button"
+                  class="shrink-0 rounded p-0.5"
+                  :class="conv.pinned ? 'text-foreground' : 'text-muted-foreground/40 hover:text-foreground'"
+                  :title="conv.pinned ? t('ai.unpinConversation') : t('ai.pinConversation')"
+                  :aria-label="conv.pinned ? t('ai.unpinConversation') : t('ai.pinConversation')"
+                  :aria-pressed="conv.pinned ? 'true' : 'false'"
+                  data-ai-conversation-pin
+                  @click.stop="toggleConversationPin(conv.id)"
+                >
+                  <Pin class="h-3 w-3" :class="{ 'fill-current': conv.pinned }" />
                 </button>
-              </span>
-              <span v-else-if="conversationRowDetail(conv).status === 'queued'" class="flex shrink-0 items-center gap-1 text-muted-foreground" :aria-label="t('ai.runStatusWaitingToStart')">
-                <Hourglass class="h-3 w-3" />
-                <span>{{ t("ai.runStatusWaitingToStart") }}</span>
-              </span>
-              <span v-else-if="conversationRowDetail(conv).status === 'awaiting_write_confirmation'" class="flex shrink-0 items-center gap-1 font-medium text-amber-600 dark:text-amber-400" :aria-label="t('ai.runStatusAwaitingConfirmation')">
-                <AlertTriangle class="h-3 w-3" />
-                <span>{{ t("ai.runStatusAwaitingConfirmation") }}</span>
-              </span>
-              <span v-else-if="conversationRowDetail(conv).status === 'pending_recoverable'" class="flex shrink-0 items-center gap-1 text-muted-foreground" :aria-label="t('ai.runStatusPendingDraft')">
-                <Clock class="h-3 w-3" />
-                <span>{{ t("ai.runStatusPendingDraft") }}</span>
-              </span>
-              <span v-else-if="conversationRowDetail(conv).status === 'completed'" class="flex min-w-0 shrink-0 items-center gap-1" :aria-label="t('ai.runStatusCompleted')" :title="conversationRowDetail(conv).summary ?? t('ai.runStatusCompleted')">
-                <Check class="h-3 w-3 shrink-0 text-green-500" />
-              </span>
-              <span
-                v-else-if="conversationRowDetail(conv).status === 'failed' || conversationRowDetail(conv).status === 'interrupted'"
-                class="flex min-w-0 shrink-0 items-center gap-1"
-                :aria-label="t(conversationRowDetail(conv).status === 'interrupted' ? 'ai.runStatusInterrupted' : 'ai.runStatusFailed')"
-                :title="conversationRowDetail(conv).reason ?? t(conversationRowDetail(conv).status === 'interrupted' ? 'ai.runStatusInterrupted' : 'ai.runStatusFailed')"
-              >
-                <AlertTriangle class="h-3 w-3 shrink-0 text-destructive" />
-                <button class="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground" :title="t('ai.retryRound')" :aria-label="t('ai.retryRound')" @click.stop="retryConversationRun(conv.id)">
-                  <RefreshCw class="h-3 w-3" />
+                <button v-if="renamingConversationId !== conv.id" type="button" class="shrink-0 rounded p-0.5 text-muted-foreground hover:text-foreground" :title="t('ai.renameConversation')" @click.stop="startRenameConversation(conv)"><Pencil class="h-3 w-3" /></button>
+                <span v-if="conversationRowDetail(conv).hasQueuedInput" class="shrink-0 rounded border border-primary/40 bg-primary/10 px-1 py-px text-[10px] text-primary" :aria-label="t('ai.rowQueuedInput')" :title="t('ai.rowQueuedInput')">{{ t("ai.rowQueuedInput") }}</span>
+                <span v-if="conversationRowDetail(conv).status === 'preparing' || conversationRowDetail(conv).status === 'running'" class="flex min-w-0 shrink-0 items-center gap-1 text-muted-foreground" :aria-label="t('ai.runStatusRunning')" :title="t('ai.runStatusRunning')">
+                  <Loader2 class="h-3 w-3 shrink-0 animate-spin" />
+                  <span class="hidden truncate min-[430px]:inline">{{ conversationRowDetail(conv).phaseText ?? t("ai.runStatusRunning") }}</span>
+                  <span v-if="conversationRowDetail(conv).elapsedSeconds !== null" class="shrink-0 tabular-nums text-muted-foreground/70">{{ formatRunElapsed(conversationRowDetail(conv).elapsedSeconds) }}</span>
+                  <button class="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-destructive" :title="t('ai.stopGenerating')" :aria-label="t('ai.stopGenerating')" @click.stop="stopConversationRun(conv.id)">
+                    <Square class="h-3 w-3" />
+                  </button>
+                </span>
+                <span v-else-if="conversationRowDetail(conv).status === 'queued'" class="flex shrink-0 items-center gap-1 text-muted-foreground" :aria-label="t('ai.runStatusWaitingToStart')">
+                  <Hourglass class="h-3 w-3" />
+                  <span>{{ t("ai.runStatusWaitingToStart") }}</span>
+                </span>
+                <span v-else-if="conversationRowDetail(conv).status === 'awaiting_write_confirmation'" class="flex shrink-0 items-center gap-1 font-medium text-amber-600 dark:text-amber-400" :aria-label="t('ai.runStatusAwaitingConfirmation')">
+                  <AlertTriangle class="h-3 w-3" />
+                  <span>{{ t("ai.runStatusAwaitingConfirmation") }}</span>
+                </span>
+                <span v-else-if="conversationRowDetail(conv).status === 'pending_recoverable'" class="flex shrink-0 items-center gap-1 text-muted-foreground" :aria-label="t('ai.runStatusPendingDraft')">
+                  <Clock class="h-3 w-3" />
+                  <span>{{ t("ai.runStatusPendingDraft") }}</span>
+                </span>
+                <span v-else-if="conversationRowDetail(conv).status === 'completed'" class="flex min-w-0 shrink-0 items-center gap-1" :aria-label="t('ai.runStatusCompleted')" :title="conversationRowDetail(conv).summary ?? t('ai.runStatusCompleted')">
+                  <Check class="h-3 w-3 shrink-0 text-green-500" />
+                </span>
+                <span
+                  v-else-if="conversationRowDetail(conv).status === 'failed' || conversationRowDetail(conv).status === 'interrupted'"
+                  class="flex min-w-0 shrink-0 items-center gap-1"
+                  :aria-label="t(conversationRowDetail(conv).status === 'interrupted' ? 'ai.runStatusInterrupted' : 'ai.runStatusFailed')"
+                  :title="conversationRowDetail(conv).reason ?? t(conversationRowDetail(conv).status === 'interrupted' ? 'ai.runStatusInterrupted' : 'ai.runStatusFailed')"
+                >
+                  <AlertTriangle class="h-3 w-3 shrink-0 text-destructive" />
+                  <button class="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground" :title="t('ai.retryRound')" :aria-label="t('ai.retryRound')" @click.stop="retryConversationRun(conv.id)">
+                    <RefreshCw class="h-3 w-3" />
+                  </button>
+                </span>
+                <span v-else-if="conversationRowDetail(conv).status === 'cancelled'" class="flex shrink-0 items-center" :aria-label="t('ai.runStatusCancelled')" :title="t('ai.runStatusCancelled')">
+                  <CircleSlash class="h-3 w-3 text-muted-foreground" />
+                </span>
+                <span v-if="conversationRowDetail(conv).unread" class="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" :aria-label="t('ai.runUnread')" :title="t('ai.runUnread')" />
+                <button class="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-background hover:text-destructive" :title="t('ai.deleteConversation')" :aria-label="t('ai.deleteConversation')" @click.stop="deleteConversation(conv.id)">
+                  <X class="h-3 w-3" />
                 </button>
-              </span>
-              <span v-else-if="conversationRowDetail(conv).status === 'cancelled'" class="flex shrink-0 items-center" :aria-label="t('ai.runStatusCancelled')" :title="t('ai.runStatusCancelled')">
-                <CircleSlash class="h-3 w-3 text-muted-foreground" />
-              </span>
-              <span v-if="conversationRowDetail(conv).unread" class="h-1.5 w-1.5 shrink-0 rounded-full bg-primary" :aria-label="t('ai.runUnread')" :title="t('ai.runUnread')" />
-              <button class="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-background hover:text-destructive" :title="t('ai.deleteConversation')" :aria-label="t('ai.deleteConversation')" @click.stop="deleteConversation(conv.id)">
-                <X class="h-3 w-3" />
-              </button>
-            </div>
+              </div>
+            </template>
           </div>
         </PopoverContent>
       </Popover>
@@ -6952,7 +7738,7 @@ async function openExternalUrl(url: string) {
             </div>
 
             <!-- Keep the metadata row as wide as the reply card so its export action stays right-aligned. -->
-            <div v-else-if="msg.content || msg.reasoning || msg.isThinking" class="flex w-full max-w-[95%] min-w-0 flex-col">
+            <div v-else-if="msg.content || msg.reasoning || msg.isThinking || msg.kind === 'outputTruncated'" class="flex w-full max-w-[95%] min-w-0 flex-col">
               <div data-ai-assistant-message-content class="ai-conversation-text w-full rounded-lg bg-muted px-3 py-2 text-xs leading-relaxed [overflow-wrap:anywhere]">
                 <div v-if="msg.reasoning || msg.isThinking" class="mb-2">
                   <button class="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition-colors" @click="toggleReasoning()">
@@ -6989,7 +7775,7 @@ async function openExternalUrl(url: string) {
                       <span v-else-if="step.durationMs !== undefined" class="ml-auto shrink-0 tabular-nums" :class="step.tone === 'danger' ? 'text-red-600 dark:text-red-400' : 'text-chart-2'">{{ formatToolDurationMs(step.durationMs) }}</span>
                       <ChevronRight v-if="step.toolResult || step.toolArgs?.sql" class="h-3 w-3 shrink-0 transition-transform duration-150" :class="[{ 'rotate-90': expandedSteps.has(step.key) }, !agentStepHasTail(step) ? 'ml-auto' : '']" />
                     </button>
-                    <AiToolApprovalCard v-if="step.approval" :approval="step.approval" @resolve="resolveToolApproval(step, $event)" />
+                    <AiToolApprovalCard v-if="step.approval && !pendingApprovalSteps.includes(step)" :approval="step.approval" @resolve="resolveToolApproval(step, $event)" />
                     <div v-if="expandedSteps.has(step.key)" class="border-t border-current/10 px-2 pb-2 pt-1">
                       <div v-if="step.toolArgs?.sql" class="mb-1 rounded bg-background/50 px-2 py-1 font-mono text-[10px] text-foreground/80 whitespace-pre-wrap">{{ step.toolArgs.sql }}</div>
                       <Button v-if="step.toolName === 'explain_query' && step.toolArgs?.sql" size="sm" variant="outline" class="mb-1 h-6 gap-1 text-[10px]" @click="emit('openExplainPlan', step.toolArgs.sql as string, conversationBinding)">
@@ -7077,6 +7863,13 @@ async function openExternalUrl(url: string) {
                     </div>
                   </div>
                 </template>
+                <div v-if="msg.kind === 'outputTruncated'" data-ai-output-truncated role="status" class="mt-2 space-y-2 border-t border-border pt-2 text-muted-foreground">
+                  <p>{{ t("ai.outputTruncated") }}</p>
+                  <Button v-if="msg === truncatedReply" data-ai-continue-generation type="button" size="sm" variant="outline" class="h-7 gap-1 text-[11px]" :disabled="isGenerating || isAttachmentProcessing || !!currentQueuedInput || !activeFullConfig" @click="continueTruncatedReply(msg)">
+                    <Play class="h-3 w-3" />
+                    {{ t("ai.continueGeneration") }}
+                  </Button>
+                </div>
                 <div v-if="msg === proposalConfirmMessage" class="mt-2 flex gap-2" :title="t('ai.proposalConfirmTitle')">
                   <Button size="sm" variant="default" class="h-7 gap-1 text-[11px]" @click="sendProposalReply(true)">
                     <Check class="h-3 w-3" />
@@ -7181,65 +7974,86 @@ async function openExternalUrl(url: string) {
       </button>
     </div>
 
-    <div class="p-2">
+    <!-- Pending approvals live outside the transcript scroll area so long
+         model output cannot scroll the decision controls out of view. -->
+    <div v-if="pendingApprovalSteps.length" class="max-h-[40%] shrink-0 overflow-y-auto border-t border-border/60 bg-background/95 px-2 py-2" data-ai-tool-approval-dock>
+      <AiToolApprovalCard v-for="step in pendingApprovalSteps" :key="`${step.approval!.sessionId}:${step.approval!.approvalId}`" :approval="step.approval!" @resolve="resolveToolApproval(step, $event)" />
+    </div>
+
+    <div class="shrink-0 p-2">
       <div ref="promptPanelRef" class="ai-prompt-context-container relative rounded-[6px] border bg-background">
         <div v-if="isAttachmentDragging" class="pointer-events-none absolute inset-0 z-50 flex items-center justify-center rounded-[6px] border-2 border-dashed border-primary bg-background/90 text-sm font-medium text-foreground shadow-sm backdrop-blur-sm">
           {{ t("ai.attachmentDropHint") }}
         </div>
         <div class="resize-handle" @mousedown="startResize"></div>
         <div class="px-2 pb-2 pt-1">
-          <div data-ai-composer-context-row :class="['ai-prompt-context-row mb-1 flex min-w-0 items-center gap-x-1 text-xs text-foreground/80', showAiSchemaSelector && 'ai-prompt-context-row--schema', compactContextControls && 'ai-prompt-context-row--compact']">
+          <div data-ai-composer-context-row :class="['ai-prompt-context-row mb-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-foreground/80', showAiSchemaSelector && 'ai-prompt-context-row--schema', compactContextControls && 'ai-prompt-context-row--compact']">
             <div v-if="pluginContext && !connectionStore.connections.length" class="flex min-w-0 max-w-[14rem] items-center gap-1" data-ai-plugin-context :title="pluginContext.title">
               <ConnectionIcon v-if="pluginContextConnection" :connection="pluginContextConnection" class="h-3 w-3 shrink-0" />
               <Server v-else class="h-3 w-3 shrink-0" />
               <span class="truncate">{{ pluginComposerConnectionName }}</span>
             </div>
-            <template v-if="connectionStore.connections.length">
-              <ConnectionIcon v-if="boundConnection" :connection="boundConnection" class="h-3 w-3 shrink-0" />
-              <Server v-else class="h-3 w-3 shrink-0" />
-              <ConnectionTreeSelect
-                :model-value="boundConnectionId"
-                :connections="connectionStore.connections"
-                :layout="connectionStore.sidebarLayout"
-                :placeholder="t('editor.selectConnection')"
-                :search-placeholder="t('editor.searchConnection')"
-                :empty-text="t('grid.noSearchResults')"
-                :trigger-class="['h-5 min-w-0 max-w-full px-1 text-foreground/80', showAiSchemaSelector && 'max-w-56 flex-1']"
-                trigger-icon-class="h-3 w-3"
-                list-class="w-72 max-w-[calc(100vw-2rem)]"
-                @update:model-value="(v) => changeConnection(v)"
-              />
+            <div v-if="connectionStore.connections.length" class="flex min-w-0 max-w-full flex-none flex-wrap items-center gap-x-2 gap-y-1">
+              <div class="flex min-w-0 max-w-full flex-none items-center gap-1">
+                <ConnectionIcon v-if="boundConnection" :connection="boundConnection" class="h-3 w-3 shrink-0" />
+                <Server v-else class="h-3 w-3 shrink-0" />
+                <ConnectionTreeSelect
+                  :model-value="boundConnectionId"
+                  :connections="connectionStore.connections"
+                  :layout="connectionStore.sidebarLayout"
+                  :placeholder="t('editor.selectConnection')"
+                  :search-placeholder="t('editor.searchConnection')"
+                  :empty-text="t('grid.noSearchResults')"
+                  trigger-class="h-5 min-w-0 max-w-56 shrink px-1 text-foreground/80"
+                  trigger-icon-class="h-3 w-3"
+                  list-class="w-72 max-w-[calc(100vw-2rem)]"
+                  @update:model-value="(v) => changeConnection(v)"
+                />
+              </div>
               <template v-if="boundConnection && showAiDatabaseSelector">
-                <Popover
-                  @update:open="
-                    (open: boolean) => {
-                      if (open) loadDatabases();
-                    }
-                  "
-                >
-                  <PopoverTrigger as-child>
-                    <Button variant="ghost" :title="selectedDatabaseLabel" :aria-label="selectedDatabaseLabel" :class="['ai-database-selector-trigger h-5 min-w-0 max-w-64 justify-start gap-1 border-0 p-0 px-1 text-xs font-normal text-foreground/80 shadow-none', showAiSchemaSelector && 'flex-1']">
-                      <Database class="ai-database-selector-icon h-3 w-3 shrink-0 text-foreground/40" />
-                      <span class="truncate">{{ selectedDatabaseLabel }}</span>
-                    </Button>
-                  </PopoverTrigger>
-                  <PopoverContent align="start" class="w-80 max-w-[calc(100vw-2rem)] p-1">
-                    <div class="relative mb-1 flex items-center border-b px-2 py-1">
-                      <Search class="pointer-events-none absolute left-3 h-3 w-3 text-muted-foreground" />
-                      <input v-model="databaseSearchQuery" type="search" class="h-6 w-full bg-transparent pl-5 text-xs outline-none placeholder:text-muted-foreground" :placeholder="t('ai.searchDatabases')" />
-                    </div>
-                    <button v-if="selectedDatabases.length > 1" type="button" class="mb-1 flex w-full items-center justify-end gap-1 border-b px-2 py-1 text-xs" @click.stop="selectedDatabases = []"><X class="h-3 w-3" />{{ t("ai.clearDatabaseSelection") }}</button>
-                    <div class="max-h-64 overflow-y-auto overscroll-contain">
-                      <button v-for="option in filteredDbSelectOptions" :key="option.value" type="button" :title="option.label" class="flex w-full min-w-0 items-center gap-2 rounded-sm px-2 py-1.5 text-left text-sm hover:bg-muted" @click="toggleDatabase(option.database)">
-                        <Check :class="['h-4 w-4 shrink-0', selectedDatabaseValues.has(option.database) ? 'opacity-100' : 'opacity-0']" />
-                        <span class="min-w-0 flex-1 truncate">{{ option.label }}</span>
-                      </button>
-                      <div v-if="!filteredDbSelectOptions.length" class="px-2 py-1.5 text-sm text-muted-foreground">{{ t("ai.noDatabasesFound") }}</div>
-                    </div>
-                  </PopoverContent>
-                </Popover>
-                <template v-if="showAiSchemaSelector">
+                <div class="flex min-w-0 max-w-full flex-none items-center">
+                  <Popover
+                    @update:open="
+                      (open: boolean) => {
+                        if (open) loadDatabases();
+                      }
+                    "
+                  >
+                    <PopoverTrigger as-child>
+                      <Button variant="ghost" :title="selectedDatabaseLabel" :aria-label="selectedDatabaseLabel" class="ai-database-selector-trigger h-5 min-w-0 max-w-64 shrink justify-start gap-1 border-0 p-0 px-1 text-xs font-normal text-foreground/80 shadow-none">
+                        <Database class="ai-database-selector-icon h-3 w-3 shrink-0 text-foreground/40" />
+                        <!-- Non-target databases are read-only context; the target is
+                           where AI SQL actions run, so it is marked in the trigger (#12972). -->
+                        <span v-if="selectedNamespace" class="flex shrink-0 items-center" :title="t('ai.databaseTarget')" data-ai-database-target-icon>
+                          <Target class="h-3 w-3 text-primary/70" />
+                        </span>
+                        <span class="truncate">{{ selectedDatabaseLabel }}</span>
+                      </Button>
+                    </PopoverTrigger>
+                    <PopoverContent align="start" class="w-80 max-w-[calc(100vw-2rem)] p-1">
+                      <div class="relative mb-1 flex items-center border-b px-2 py-1">
+                        <Search class="pointer-events-none absolute left-3 h-3 w-3 text-muted-foreground" />
+                        <input v-model="databaseSearchQuery" type="search" class="h-6 w-full bg-transparent pl-5 text-xs outline-none placeholder:text-muted-foreground" :placeholder="t('ai.searchDatabases')" />
+                      </div>
+                      <button v-if="selectedDatabases.length > 1" type="button" class="mb-1 flex w-full items-center justify-end gap-1 border-b px-2 py-1 text-xs" @click.stop="clearDatabaseSelection()"><X class="h-3 w-3" />{{ t("ai.clearDatabaseSelection") }}</button>
+                      <div class="max-h-64 overflow-y-auto overscroll-contain">
+                        <div v-for="option in filteredDbSelectOptions" :key="option.value" class="flex w-full min-w-0 items-center gap-1 rounded-sm pr-1 text-sm hover:bg-muted">
+                          <button type="button" :title="option.label" class="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left" @click="toggleDatabase(option.database)">
+                            <Check :class="['h-4 w-4 shrink-0', selectedDatabaseValues.has(option.database) ? 'opacity-100' : 'opacity-0']" />
+                            <span class="min-w-0 flex-1 truncate">{{ option.label }}</span>
+                          </button>
+                          <span v-if="isTargetNamespace(option.database)" class="shrink-0 rounded-sm bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary" data-ai-database-target>{{ t("ai.databaseTarget") }}</span>
+                          <button v-else type="button" class="shrink-0 rounded-sm px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-foreground/5 hover:text-foreground" data-ai-database-target-action @click.stop="setDatabaseTarget(option.database)">{{ t("ai.setDatabaseTarget") }}</button>
+                        </div>
+                        <div v-if="!filteredDbSelectOptions.length" class="px-2 py-1.5 text-sm text-muted-foreground">{{ t("ai.noDatabasesFound") }}</div>
+                      </div>
+                    </PopoverContent>
+                  </Popover>
+                </div>
+                <div v-if="showAiSchemaSelector" class="flex min-w-0 max-w-full flex-none items-center gap-1">
                   <Layers class="h-3 w-3 shrink-0 text-foreground/40" />
+                  <!-- The previous list survives a failed refresh (#16628), so mark it instead of pretending it is current. -->
+                  <AlertTriangle v-if="aiSchemaRefreshFailed" class="h-3 w-3 shrink-0 text-amber-500" :title="t('ai.schemaRefreshFailed')" :aria-label="t('ai.schemaRefreshFailed')" data-ai-schema-refresh-failed />
                   <SearchableSelect
                     :model-value="boundSchema || ''"
                     :options="aiSchemaOptions.length ? aiSchemaOptions : boundSchema ? [boundSchema] : []"
@@ -7249,7 +8063,7 @@ async function openExternalUrl(url: string) {
                     :loading-text="t('common.loading')"
                     :loading="isLoadingSchemas(boundConnection.id, aiSchemaDatabaseKey)"
                     trigger-variant="ghost"
-                    trigger-class="h-5 min-w-0 max-w-36 flex-1 p-0 px-1 text-foreground/80"
+                    trigger-class="h-5 min-w-0 max-w-36 shrink p-0 px-1 text-foreground/80"
                     trigger-icon-class="h-3 w-3"
                     list-class="w-56"
                     @update:model-value="changeSchema"
@@ -7259,134 +8073,179 @@ async function openExternalUrl(url: string) {
                       }
                     "
                   />
-                </template>
+                </div>
               </template>
-            </template>
-            <span class="ai-prompt-context-spacer min-w-0 flex-1" />
-            <!-- Template selector -->
-            <Popover v-if="!pluginContext" v-model:open="showTemplateSelector">
-              <PopoverTrigger as-child>
-                <button
-                  type="button"
-                  class="ai-template-selector-trigger flex min-w-0 max-w-[40%] items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
-                  :aria-label="templateSelectorTriggerLabel"
-                  :title="templateSelectorTriggerLabel"
-                >
-                  <FileCode class="h-3 w-3" />
-                  <span class="ai-template-selector-label truncate">{{ templateSelectorTriggerLabel }}</span>
-                  <svg class="ai-template-selector-chevron h-3 w-3 shrink-0 opacity-60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6" /></svg>
-                </button>
-              </PopoverTrigger>
-              <PopoverContent align="end" class="w-64 gap-0 p-1.5">
-                <div class="max-h-64 overflow-auto">
-                  <div v-if="!promptTemplateStore.isLoaded" class="px-3 py-4 text-center text-xs text-muted-foreground">
-                    {{ t("ai.templateSelectorLoading") }}
-                  </div>
-                  <div v-else-if="promptTemplateStore.templates.length === 0" class="px-3 py-4 text-center text-xs text-muted-foreground">
-                    {{ t("ai.templateSelectorEmpty") }}
-                  </div>
-                  <template v-else>
-                    <template v-for="tpl in promptTemplateStore.templates" :key="tpl.id">
-                      <button type="button" class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-xs hover:bg-muted" @click="toggleTemplateId(tpl.id)">
-                        <div class="flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border" :class="activeTemplateIds.includes(tpl.id) ? 'border-primary bg-primary text-primary-foreground' : ''">
-                          <Check v-if="activeTemplateIds.includes(tpl.id)" class="h-3 w-3" />
-                        </div>
-                        <div class="flex-1 truncate text-left">
-                          <div class="flex items-center gap-1 font-medium">
-                            <span class="truncate">{{ tpl.name }}</span>
-                            <Star v-if="isDefaultTemplateForCurrentDb(tpl.id)" class="h-3 w-3 shrink-0 text-amber-500" :title="t('ai.templateDefaultBadgeTitle', { type: currentDbTypeLabel() })" />
-                          </div>
-                          <div class="text-[10px] text-muted-foreground truncate">{{ tpl.content.slice(0, 60) }}</div>
-                        </div>
+              <!-- Plugin tools this conversation may use (#13978). Opening a plugin
+                 connection is not consent for the assistant; only checked
+                 connections reach the model. -->
+              <Popover v-if="showPluginToolsSelector" :open="pluginToolsOpen" @update:open="onPluginToolsOpenChange">
+                <PopoverTrigger as-child>
+                  <button
+                    type="button"
+                    class="ai-plugin-tools-trigger flex min-w-0 items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-70 disabled:hover:bg-transparent"
+                    :disabled="isPluginConnectionTarget"
+                    :aria-label="pluginToolsTriggerLabel"
+                    :title="pluginToolsTriggerLabel"
+                  >
+                    <Plug class="h-3 w-3" />
+                    <span class="ai-plugin-tools-label max-w-40 truncate">{{ pluginToolsTriggerText }}</span>
+                    <span v-if="!isPluginConnectionTarget && activePluginConnectionIds.length" class="ai-plugin-tools-count rounded-sm bg-primary px-1 text-[10px] font-medium text-primary-foreground">{{ activePluginConnectionIds.length }}</span>
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent align="start" class="w-72 gap-0 p-1.5">
+                  <div class="px-2 py-1 text-xs font-medium">{{ t("ai.pluginToolsTitle") }}</div>
+                  <p class="px-2 pb-1 text-[11px] leading-4 text-muted-foreground">{{ t("ai.pluginToolsDescription") }}</p>
+                  <div class="max-h-64 overflow-auto">
+                    <template v-for="group in pluginToolGroups" :key="group.pluginId">
+                      <div v-if="group.pluginName" class="px-2 pb-1 pt-2 text-[11px] font-medium text-muted-foreground">{{ group.pluginName }}</div>
+                      <button v-for="row in group.rows" :key="row.id" type="button" class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs hover:bg-muted" :aria-pressed="isPluginConnectionAttached(row.id)" @click="togglePluginConnection(row.id)">
+                        <span class="flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border" :class="isPluginConnectionAttached(row.id) ? 'border-primary bg-primary text-primary-foreground' : ''">
+                          <Check v-if="isPluginConnectionAttached(row.id)" class="h-3 w-3" />
+                        </span>
+                        <ConnectionIcon v-if="row.connection" :connection="row.connection" class="h-3.5 w-3.5 shrink-0" />
+                        <Plug v-else class="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                        <span class="min-w-0 flex-1 truncate">{{ row.name }}</span>
+                        <!-- A stored attachment whose connection is closed stays
+                           listed (so it can be detached) but says it is inactive. -->
+                        <span class="shrink-0 text-[10px]" :class="row.connected ? 'text-muted-foreground' : 'text-amber-600'">{{ row.connected ? t("connection.connected") : t("connection.disconnected") }}</span>
                       </button>
                     </template>
-                  </template>
-                </div>
-                <div v-if="promptTemplateStore.isLoaded && promptTemplateStore.templates.length > 0" class="border-t mt-1 pt-1 px-1">
-                  <button type="button" class="flex w-full items-center gap-2 rounded-sm px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground" @click="deselectAllTemplates">
-                    {{ t("ai.templateSelectorDeselectAll") }}
+                    <div v-if="!pluginToolGroups.length" class="px-2 py-3 text-xs text-muted-foreground">{{ t("ai.pluginToolsEmpty") }}</div>
+                  </div>
+                  <p v-if="inactivePluginConnectionCount" class="border-t px-2 pt-1.5 text-[10px] leading-4 text-amber-600">{{ t("ai.pluginToolsClosedHint", { count: inactivePluginConnectionCount }) }}</p>
+                  <p v-if="overflowPluginConnections.length" data-ai-plugin-tools-overflow class="border-t px-2 pt-1.5 text-[10px] leading-4 text-amber-600">
+                    {{ t("ai.pluginToolsOverflowHint", { count: overflowPluginConnections.length, names: overflowPluginConnections.map((connection) => connection.name).join(", ") }) }}
+                  </p>
+                  <p class="border-t px-2 pt-1.5 text-[10px] leading-4 text-muted-foreground">{{ t("ai.pluginToolsHowTo") }}</p>
+                </PopoverContent>
+              </Popover>
+            </div>
+            <div class="flex min-w-0 max-w-full flex-none items-center gap-1">
+              <!-- Template selector -->
+              <Popover v-if="!pluginContext" v-model:open="showTemplateSelector">
+                <PopoverTrigger as-child>
+                  <button
+                    type="button"
+                    class="ai-template-selector-trigger flex min-w-0 max-w-56 items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                    :aria-label="templateSelectorTriggerLabel"
+                    :title="templateSelectorTriggerLabel"
+                  >
+                    <FileCode class="h-3 w-3 shrink-0" />
+                    <span class="ai-template-selector-label truncate">{{ templateSelectorTriggerLabel }}</span>
+                    <svg class="ai-template-selector-chevron h-3 w-3 shrink-0 opacity-60" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6" /></svg>
                   </button>
-                </div>
-              </PopoverContent>
-            </Popover>
-            <!-- Skill selector (read-only user SKILL.md library) -->
-            <Popover v-model:open="skillSelectorOpen">
-              <PopoverTrigger as-child>
-                <button
-                  type="button"
-                  class="ai-skills-selector-trigger flex min-w-0 items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
-                  :disabled="skillCapabilityUnavailable"
-                  :aria-label="skillSelectorTriggerLabel"
-                  :title="skillSelectorTriggerLabel"
-                >
-                  <Layers class="h-3 w-3" />
-                  <span class="ai-skills-selector-label truncate">{{ t("ai.skillsEntry") }}</span>
-                  <span v-if="selectedSkillIds.length" class="ai-skills-selector-count rounded-sm bg-primary px-1 text-[10px] font-medium text-primary-foreground">{{ selectedSkillIds.length }}</span>
-                </button>
-              </PopoverTrigger>
-              <PopoverContent align="end" class="w-72 gap-0 p-1.5">
-                <div class="max-h-64 overflow-auto">
-                  <div v-if="userSkillStore.isLoading && !userSkillStore.hasLoadedOnce" class="px-3 py-4 text-center text-xs text-muted-foreground">
-                    {{ t("ai.skillsLoading") }}
-                  </div>
-                  <div v-else-if="userSkillStore.lastError" class="space-y-1 px-3 py-4 text-center text-xs text-muted-foreground">
-                    <div>{{ t("ai.skillsLoadError") }}</div>
-                    <button type="button" class="text-[11px] text-primary hover:underline" @click="refreshSkills">
-                      {{ t("ai.skillsRetry") }}
-                    </button>
-                  </div>
-                  <div v-else-if="userSkillStore.totalCount === 0" class="px-3 py-4 text-center text-xs text-muted-foreground">
-                    {{ t("ai.skillsEmpty") }}
-                  </div>
-                  <template v-else>
-                    <template v-for="group in userSkillStore.groupedSkills" :key="group.source">
-                      <div class="px-2 pb-1 pt-2 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
-                        {{ t(group.source === "custom" ? "ai.skillsGroupCustom" : "ai.skillsGroupDefault") }}
-                      </div>
-                      <!-- Same-root name collision: the model addresses skills by name + source,
-                           so it cannot pick between these two, and only changing one of the two
-                           frontmatter `name` values fixes it (the folder name is irrelevant). -->
-                      <div v-if="duplicateNamesBySource.get(group.source)?.size" class="ai-skill-duplicate-note mx-2 mb-1 rounded-sm bg-amber-500/10 px-2 py-1 text-[10px] leading-snug text-amber-600">
-                        {{ t("ai.skillsDuplicateNameNote") }}
-                      </div>
-                      <template v-for="skill in group.skills" :key="skill.id">
-                        <button type="button" class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-xs hover:bg-muted" :aria-pressed="selectedSkillIds.includes(skill.id)" @click="toggleSkillSelected(skill.id)">
-                          <div class="flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border" :class="selectedSkillIds.includes(skill.id) ? 'border-primary bg-primary text-primary-foreground' : ''">
-                            <Check v-if="selectedSkillIds.includes(skill.id)" class="h-3 w-3" />
+                </PopoverTrigger>
+                <PopoverContent align="end" class="w-64 gap-0 p-1.5">
+                  <div class="max-h-64 overflow-auto">
+                    <div v-if="!promptTemplateStore.isLoaded" class="px-3 py-4 text-center text-xs text-muted-foreground">
+                      {{ t("ai.templateSelectorLoading") }}
+                    </div>
+                    <div v-else-if="promptTemplateStore.templates.length === 0" class="px-3 py-4 text-center text-xs text-muted-foreground">
+                      {{ t("ai.templateSelectorEmpty") }}
+                    </div>
+                    <template v-else>
+                      <template v-for="tpl in promptTemplateStore.templates" :key="tpl.id">
+                        <button type="button" class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-xs hover:bg-muted" @click="toggleTemplateId(tpl.id)">
+                          <div class="flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border" :class="activeTemplateIds.includes(tpl.id) ? 'border-primary bg-primary text-primary-foreground' : ''">
+                            <Check v-if="activeTemplateIds.includes(tpl.id)" class="h-3 w-3" />
                           </div>
-                          <div class="min-w-0 flex-1 text-left">
-                            <div class="flex items-center gap-1">
-                              <span class="truncate font-medium">{{ skill.name }}</span>
-                              <span v-if="duplicateNamesBySource.get(group.source)?.has(skill.name)" class="ai-skill-duplicate-name inline-flex shrink-0 items-center gap-0.5 rounded-sm bg-amber-500/15 px-1 text-[10px] font-normal text-amber-600" :title="t('ai.skillsDuplicateName')">
-                                <AlertTriangle class="h-2.5 w-2.5" />
-                                {{ t("ai.skillsDuplicateName") }}
-                              </span>
+                          <div class="flex-1 truncate text-left">
+                            <div class="flex items-center gap-1 font-medium">
+                              <span class="truncate">{{ tpl.name }}</span>
+                              <Star v-if="isDefaultTemplateForCurrentDb(tpl.id)" class="h-3 w-3 shrink-0 text-amber-500" :title="t('ai.templateDefaultBadgeTitle', { type: currentDbTypeLabel() })" />
                             </div>
-                            <div class="truncate text-[10px] text-muted-foreground">{{ skill.description }}</div>
+                            <div class="text-[10px] text-muted-foreground truncate">{{ tpl.content.slice(0, 60) }}</div>
                           </div>
                         </button>
                       </template>
                     </template>
-                  </template>
-                </div>
-                <div class="border-t mt-1 px-1 pt-1">
-                  <div class="flex gap-1">
-                    <button type="button" class="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-50" :disabled="!canSelectAllSkills" @click="selectAllSkills">
-                      <Check class="h-3 w-3 shrink-0" />
-                      {{ t("ai.skillsSelectAll") }}
-                    </button>
-                    <button type="button" class="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-50" :disabled="selectedSkillIds.length === 0" @click="deselectAllSkills">
-                      <X class="h-3 w-3 shrink-0" />
-                      {{ t("ai.skillsDeselectAll") }}
+                  </div>
+                  <div v-if="promptTemplateStore.isLoaded && promptTemplateStore.templates.length > 0" class="border-t mt-1 pt-1 px-1">
+                    <button type="button" class="flex w-full items-center gap-2 rounded-sm px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground" @click="deselectAllTemplates">
+                      {{ t("ai.templateSelectorDeselectAll") }}
                     </button>
                   </div>
-                  <button type="button" class="flex w-full items-center gap-2 rounded-sm px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground" :disabled="userSkillStore.isLoading" @click="refreshSkills">
-                    <Loader2 v-if="userSkillStore.isLoading" class="h-3 w-3 animate-spin" />
-                    {{ t("ai.skillsRefresh") }}
+                </PopoverContent>
+              </Popover>
+              <!-- Skill selector (read-only user SKILL.md library) -->
+              <Popover v-model:open="skillSelectorOpen">
+                <PopoverTrigger as-child>
+                  <button
+                    type="button"
+                    class="ai-skills-selector-trigger flex shrink-0 items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent"
+                    :disabled="skillCapabilityUnavailable"
+                    :aria-label="skillSelectorTriggerLabel"
+                    :title="skillSelectorTriggerLabel"
+                  >
+                    <Layers class="h-3 w-3 shrink-0" />
+                    <span class="ai-skills-selector-label truncate">{{ t("ai.skillsEntry") }}</span>
+                    <span v-if="selectedSkillIds.length" class="ai-skills-selector-count rounded-sm bg-primary px-1 text-[10px] font-medium text-primary-foreground">{{ selectedSkillIds.length }}</span>
                   </button>
-                </div>
-              </PopoverContent>
-            </Popover>
+                </PopoverTrigger>
+                <PopoverContent align="end" class="w-72 gap-0 p-1.5">
+                  <div class="max-h-64 overflow-auto">
+                    <div v-if="userSkillStore.isLoading && !userSkillStore.hasLoadedOnce" class="px-3 py-4 text-center text-xs text-muted-foreground">
+                      {{ t("ai.skillsLoading") }}
+                    </div>
+                    <div v-else-if="userSkillStore.lastError" class="space-y-1 px-3 py-4 text-center text-xs text-muted-foreground">
+                      <div>{{ t("ai.skillsLoadError") }}</div>
+                      <button type="button" class="text-[11px] text-primary hover:underline" @click="refreshSkills">
+                        {{ t("ai.skillsRetry") }}
+                      </button>
+                    </div>
+                    <div v-else-if="userSkillStore.totalCount === 0" class="px-3 py-4 text-center text-xs text-muted-foreground">
+                      {{ t("ai.skillsEmpty") }}
+                    </div>
+                    <template v-else>
+                      <template v-for="group in userSkillStore.groupedSkills" :key="group.source">
+                        <div class="px-2 pb-1 pt-2 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+                          {{ t(group.source === "custom" ? "ai.skillsGroupCustom" : "ai.skillsGroupDefault") }}
+                        </div>
+                        <!-- Same-root name collision: the model addresses skills by name + source,
+                           so it cannot pick between these two, and only changing one of the two
+                           frontmatter `name` values fixes it (the folder name is irrelevant). -->
+                        <div v-if="duplicateNamesBySource.get(group.source)?.size" class="ai-skill-duplicate-note mx-2 mb-1 rounded-sm bg-amber-500/10 px-2 py-1 text-[10px] leading-snug text-amber-600">
+                          {{ t("ai.skillsDuplicateNameNote") }}
+                        </div>
+                        <template v-for="skill in group.skills" :key="skill.id">
+                          <button type="button" class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-xs hover:bg-muted" :aria-pressed="selectedSkillIds.includes(skill.id)" @click="toggleSkillSelected(skill.id)">
+                            <div class="flex h-4 w-4 shrink-0 items-center justify-center rounded-sm border" :class="selectedSkillIds.includes(skill.id) ? 'border-primary bg-primary text-primary-foreground' : ''">
+                              <Check v-if="selectedSkillIds.includes(skill.id)" class="h-3 w-3" />
+                            </div>
+                            <div class="min-w-0 flex-1 text-left">
+                              <div class="flex items-center gap-1">
+                                <span class="truncate font-medium">{{ skill.name }}</span>
+                                <span v-if="duplicateNamesBySource.get(group.source)?.has(skill.name)" class="ai-skill-duplicate-name inline-flex shrink-0 items-center gap-0.5 rounded-sm bg-amber-500/15 px-1 text-[10px] font-normal text-amber-600" :title="t('ai.skillsDuplicateName')">
+                                  <AlertTriangle class="h-2.5 w-2.5" />
+                                  {{ t("ai.skillsDuplicateName") }}
+                                </span>
+                              </div>
+                              <div class="truncate text-[10px] text-muted-foreground">{{ skill.description }}</div>
+                            </div>
+                          </button>
+                        </template>
+                      </template>
+                    </template>
+                  </div>
+                  <div class="border-t mt-1 px-1 pt-1">
+                    <div class="flex gap-1">
+                      <button type="button" class="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-50" :disabled="!canSelectAllSkills" @click="selectAllSkills">
+                        <Check class="h-3 w-3 shrink-0" />
+                        {{ t("ai.skillsSelectAll") }}
+                      </button>
+                      <button type="button" class="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-50" :disabled="selectedSkillIds.length === 0" @click="deselectAllSkills">
+                        <X class="h-3 w-3 shrink-0" />
+                        {{ t("ai.skillsDeselectAll") }}
+                      </button>
+                    </div>
+                    <button type="button" class="flex w-full items-center gap-2 rounded-sm px-2 py-1 text-xs text-muted-foreground hover:bg-muted hover:text-foreground" :disabled="userSkillStore.isLoading" @click="refreshSkills">
+                      <Loader2 v-if="userSkillStore.isLoading" class="h-3 w-3 animate-spin" />
+                      {{ t("ai.skillsRefresh") }}
+                    </button>
+                  </div>
+                </PopoverContent>
+              </Popover>
+            </div>
           </div>
           <div v-if="mentionOpen" class="absolute bottom-full left-2 right-2 z-20 mb-1 max-h-56 overflow-hidden rounded-md border bg-popover text-popover-foreground shadow-md">
             <div v-if="mentionLoading" class="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
@@ -7473,31 +8332,62 @@ async function openExternalUrl(url: string) {
           <!-- Req 13: a chip has two states (idle / loaded in this conversation)
                and clicking its body force-loads the skill. Removal therefore needs
                its own control — one button cannot both load and remove. -->
-          <div v-if="selectedSkillChips.length" class="mb-1.5 flex flex-wrap gap-1">
-            <span v-for="chip in selectedSkillChips" :key="chip.id" class="inline-flex max-w-full items-center rounded border bg-muted/60 text-[11px] text-foreground/90" :class="chip.unavailable ? 'border-destructive/50 text-destructive' : chip.loaded ? 'border-emerald-500/60' : 'border-border/80'">
+          <div v-if="selectedSkillChips.length" class="mb-1.5 flex flex-wrap items-center gap-1">
+            <template v-if="selectedSkillsCollapsed">
               <button
                 type="button"
-                class="ai-skill-chip flex min-w-0 items-center gap-1 py-0.5 pl-1.5 pr-1 hover:bg-muted disabled:cursor-not-allowed"
-                :disabled="skillCapabilityUnavailable || chip.loaded"
-                :title="chip.loaded ? t('ai.skillsLoadedState') : skillCapabilityUnavailable ? t('ai.skillsUnsupportedForCliProvider') : t('ai.skillsPreload')"
-                @click="preloadSkill(chip.id)"
+                class="ai-skills-expand-toggle inline-flex max-w-full items-center gap-1.5 rounded border border-border/80 bg-muted/60 px-2 py-0.5 text-[11px] text-foreground/90 hover:bg-muted"
+                :title="t('ai.skillsExpand')"
+                :aria-label="t('ai.skillsExpand')"
+                @click="selectedSkillsCollapsed = false"
               >
-                <Loader2 v-if="skillPreloadPending.includes(chip.id)" class="h-3 w-3 shrink-0 animate-spin" />
-                <Check v-else-if="chip.loaded" class="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                <AlertTriangle v-else-if="chip.unavailable" class="h-3 w-3 shrink-0" />
-                <Layers v-else class="h-3 w-3 shrink-0 text-primary" />
-                <span class="truncate" :title="chip.description || chip.name">{{ chip.name }}</span>
-                <span class="shrink-0 text-[9px] text-muted-foreground">{{ t(chip.source === "custom" ? "ai.skillsGroupCustom" : "ai.skillsGroupDefault") }}</span>
-                <span v-if="chip.loaded" class="shrink-0 text-[9px] font-medium text-emerald-600 dark:text-emerald-400">{{ t("ai.skillsLoadedState") }}</span>
+                <Layers class="h-3 w-3 shrink-0 text-primary" />
+                <span class="truncate font-medium">{{ t("ai.skillsSelectedCount", { count: selectedSkillChips.length }) }}</span>
+                <span v-if="loadedSelectedSkillsCount > 0" class="shrink-0 text-[9px] font-medium text-emerald-600 dark:text-emerald-400"> ({{ loadedSelectedSkillsCount }}/{{ selectedSkillChips.length }} {{ t("ai.skillsLoadedState") }}) </span>
+                <ChevronDown class="h-3 w-3 shrink-0 text-muted-foreground" />
               </button>
-              <button type="button" class="ai-skill-chip-remove shrink-0 py-0.5 pl-0.5 pr-1.5 hover:text-destructive" :aria-label="t('common.remove')" :title="t('common.remove')" @click="removeSelectedSkill(chip.id)">
-                <X class="h-3 w-3 shrink-0" />
+            </template>
+            <template v-else>
+              <span
+                v-for="chip in selectedSkillChips"
+                :key="chip.id"
+                class="inline-flex max-w-full items-center rounded border bg-muted/60 text-[11px] text-foreground/90"
+                :class="chip.unavailable ? 'border-destructive/50 text-destructive' : chip.loaded ? 'border-emerald-500/60' : 'border-border/80'"
+              >
+                <button
+                  type="button"
+                  class="ai-skill-chip flex min-w-0 items-center gap-1 py-0.5 pl-1.5 pr-1 hover:bg-muted disabled:cursor-not-allowed"
+                  :disabled="skillCapabilityUnavailable || chip.loaded"
+                  :title="chip.loaded ? t('ai.skillsLoadedState') : skillCapabilityUnavailable ? t('ai.skillsUnsupportedForCliProvider') : t('ai.skillsPreload')"
+                  @click="preloadSkill(chip.id)"
+                >
+                  <Loader2 v-if="skillPreloadPending.includes(chip.id)" class="h-3 w-3 shrink-0 animate-spin" />
+                  <Check v-else-if="chip.loaded" class="h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <AlertTriangle v-else-if="chip.unavailable" class="h-3 w-3 shrink-0" />
+                  <Layers v-else class="h-3 w-3 shrink-0 text-primary" />
+                  <span class="truncate" :title="chip.description || chip.name">{{ chip.name }}</span>
+                  <span class="shrink-0 text-[9px] text-muted-foreground">{{ t(chip.source === "custom" ? "ai.skillsGroupCustom" : "ai.skillsGroupDefault") }}</span>
+                  <span v-if="chip.loaded" class="shrink-0 text-[9px] font-medium text-emerald-600 dark:text-emerald-400">{{ t("ai.skillsLoadedState") }}</span>
+                </button>
+                <button type="button" class="ai-skill-chip-remove shrink-0 py-0.5 pl-0.5 pr-1.5 hover:text-destructive" :aria-label="t('common.remove')" :title="t('common.remove')" @click="removeSelectedSkill(chip.id)">
+                  <X class="h-3 w-3 shrink-0" />
+                </button>
+              </span>
+              <button
+                type="button"
+                class="ai-skills-collapse-toggle inline-flex items-center gap-1 rounded border border-border/80 bg-muted/60 px-1.5 py-0.5 text-[11px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                :title="t('ai.skillsCollapse')"
+                :aria-label="t('ai.skillsCollapse')"
+                @click="selectedSkillsCollapsed = true"
+              >
+                <ChevronUp class="h-3 w-3 shrink-0" />
+                <span>{{ t("ai.skillsCollapse") }}</span>
               </button>
-            </span>
+            </template>
           </div>
           <!-- Req 14: one one-time hint per conversation while nothing selected has
                been loaded yet. Clicking it is the same force-load as the chip. -->
-          <div v-if="showSkillHint" class="mb-1.5">
+          <div v-if="showSkillHint && !selectedSkillsCollapsed" class="mb-1.5">
             <button type="button" class="ai-skill-hint inline-flex max-w-full items-center gap-1 rounded border border-primary/40 bg-primary/5 px-1.5 py-0.5 text-left text-[11px] text-primary hover:bg-primary/10" :title="t('ai.skillsPreload')" @click="preloadHintedSkill">
               <Sparkles class="h-3 w-3 shrink-0" />
               <span class="truncate">{{ skillHintText }}</span>
@@ -7598,7 +8488,7 @@ async function openExternalUrl(url: string) {
             @keydown="onPromptKeydown"
             @paste="onPromptPaste"
           />
-          <input ref="csvFileInputRef" type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp,.csv,.md,.markdown,.txt,.text,.json,.yaml,.yml,.xml,.log,.tsv" class="hidden" @change="onCsvFileSelected" />
+          <input ref="csvFileInputRef" type="file" multiple accept="image/png,image/jpeg,image/gif,image/webp,.csv,.md,.markdown,.txt,.text,.json,.yaml,.yml,.xml,.log,.tsv,.sql" class="hidden" @change="onCsvFileSelected" />
           <!-- Gentle >60s hint (Issue #6743 feature 1): never asserts the request is
                stuck/hung, only that it is running long and may be waited on or stopped. -->
           <div v-if="statusLongRunningHintVisible" class="mb-1.5 flex items-center gap-1.5 rounded-[7px] border border-warning/30 bg-warning/10 px-[9px] py-[5px] text-[11px] text-warning">
@@ -7717,20 +8607,31 @@ async function openExternalUrl(url: string) {
                           {{ modelSearchQuery.trim() ? t("ai.noModelMatch") : t("ai.noModels") }}
                         </div>
                         <template v-if="getConfigModelOptions(config).length">
-                          <button
+                          <div
                             v-for="model in getConfigModelOptions(config)"
                             :key="model.id"
-                            type="button"
-                            class="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
+                            class="group/model flex w-full items-center gap-1.5 rounded-sm px-2 py-1 text-left text-xs hover:bg-accent hover:text-accent-foreground"
                             :class="model.id === settings.activeModel?.modelId && config.id === settings.activeModel?.configId ? 'bg-accent text-accent-foreground' : ''"
-                            @click="handleModelSelect(config.id, model.id)"
                           >
-                            <span class="min-w-0 flex-1 truncate">
-                              {{ model.displayName || model.id }}
-                              <span v-if="model.displayName && model.displayName !== model.id" class="ml-1 text-[10px] text-muted-foreground">{{ model.id }}</span>
-                            </span>
-                            <Check v-if="model.id === settings.activeModel?.modelId && config.id === settings.activeModel?.configId" class="h-3.5 w-3.5 shrink-0 text-primary" />
-                          </button>
+                            <button type="button" class="flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left" :data-model-id="model.id" @click="handleModelSelect(config.id, model.id)">
+                              <span class="min-w-0 flex-1 truncate">
+                                {{ model.displayName || model.id }}
+                                <span v-if="model.displayName && model.displayName !== model.id" class="ml-1 text-[10px] text-muted-foreground">{{ model.id }}</span>
+                              </span>
+                              <Check v-if="model.id === settings.activeModel?.modelId && config.id === settings.activeModel?.configId" class="h-3.5 w-3.5 shrink-0 text-primary" />
+                            </button>
+                            <button
+                              v-if="canRemoveModel(config, model.id)"
+                              type="button"
+                              class="rounded p-0.5 text-muted-foreground opacity-0 transition-opacity hover:text-destructive focus-visible:opacity-100 group-hover/model:opacity-100"
+                              :title="t('common.delete')"
+                              :aria-label="t('common.delete')"
+                              :data-remove-model="model.id"
+                              @click.stop="handleRemoveModel(config.id, model.id)"
+                            >
+                              <X class="h-3 w-3 shrink-0" />
+                            </button>
+                          </div>
                         </template>
                         <div v-if="getModelCatalog(config.id).status === 'error' && getModelsForConfig(config.id).length" class="flex items-center justify-between gap-2 px-2 py-1 text-[10px] text-muted-foreground">
                           <span class="truncate" :title="getModelCatalog(config.id).error">{{ t("ai.modelLoadFailed") }}</span>
@@ -7939,8 +8840,7 @@ async function openExternalUrl(url: string) {
 }
 
 .ai-prompt-context-row--compact .ai-template-selector-trigger,
-.ai-prompt-context-row--compact .ai-skills-selector-trigger,
-.ai-prompt-context-row--compact .ai-database-selector-trigger {
+.ai-prompt-context-row--compact .ai-skills-selector-trigger {
   flex: 0 0 1.5rem;
   width: 1.5rem;
   max-width: 1.5rem;
@@ -7952,8 +8852,7 @@ async function openExternalUrl(url: string) {
 .ai-prompt-context-row--compact .ai-template-selector-label,
 .ai-prompt-context-row--compact .ai-template-selector-chevron,
 .ai-prompt-context-row--compact .ai-skills-selector-label,
-.ai-prompt-context-row--compact .ai-skills-selector-count,
-.ai-prompt-context-row--compact .ai-database-selector-trigger > span {
+.ai-prompt-context-row--compact .ai-skills-selector-count {
   display: none;
 }
 
@@ -8053,7 +8952,7 @@ async function openExternalUrl(url: string) {
   background: var(--muted);
   padding: 0.125rem 0.375rem;
   font-size: var(--dbx-ai-inline-code-font-size, 11px);
-  font-family: ui-monospace, monospace;
+  font-family: var(--dbx-ai-content-font-family, ui-monospace, monospace);
 }
 .ai-markdown :deep(pre) {
   background: var(--muted);
@@ -8061,10 +8960,14 @@ async function openExternalUrl(url: string) {
   padding: 0.5em 0.75em;
   margin: 0.3em 0;
   overflow-x: auto;
+  font-family: var(--dbx-ai-content-font-family, ui-monospace, monospace);
+  font-size: var(--dbx-ai-code-font-size, 0.75rem);
 }
 .ai-markdown :deep(pre code) {
   background: none;
   padding: 0;
+  font-family: inherit;
+  font-size: inherit;
 }
 .ai-markdown :deep(table) {
   border-collapse: collapse;
@@ -8135,8 +9038,13 @@ html.dbx-legacy-webview.dark .ai-markdown :deep(.ai-markdown-table-wrap:hover::-
 }
 
 .ai-code-block {
-  font-family: ui-monospace, monospace;
+  font-family: var(--dbx-ai-content-font-family, ui-monospace, monospace);
   font-size: var(--dbx-ai-code-font-size, 0.75rem);
+}
+
+.ai-code-block :deep(code) {
+  font-family: inherit;
+  font-size: inherit;
 }
 
 .ai-message-scroll :deep([data-slot="scroll-area-viewport"]) {

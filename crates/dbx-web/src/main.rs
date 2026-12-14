@@ -1,4 +1,5 @@
 mod auth;
+mod captcha;
 mod credentials;
 mod demo;
 mod error;
@@ -256,6 +257,35 @@ async fn directory_static_cache_policy(request: Request<axum::body::Body>, next:
     response
 }
 
+/// Response headers a security scanner expects on the browser build (#15439).
+///
+/// The bundle is served over whatever TLS the operator terminates in front of
+/// it, so the headers are unconditional: `Strict-Transport-Security` is ignored
+/// by browsers on plain HTTP and takes effect as soon as the client sees HTTPS.
+/// `X-XSS-Protection: 0` is the current recommendation (the legacy auditor is
+/// itself an XSS vector) while still answering scanners that only look for the
+/// header's presence.
+const SECURITY_RESPONSE_HEADERS: [(&str, &str); 7] = [
+    ("x-content-type-options", "nosniff"),
+    ("x-frame-options", "SAMEORIGIN"),
+    ("referrer-policy", "strict-origin-when-cross-origin"),
+    ("x-xss-protection", "0"),
+    ("x-download-options", "noopen"),
+    ("x-permitted-cross-domain-policies", "none"),
+    ("strict-transport-security", "max-age=31536000"),
+];
+
+/// Applies [`SECURITY_RESPONSE_HEADERS`] to every response, API and assets alike.
+async fn security_headers(request: Request<axum::body::Body>, next: middleware::Next) -> Response {
+    use axum::http::header::{HeaderName, HeaderValue};
+
+    let mut response = next.run(request).await;
+    for (name, value) in SECURITY_RESPONSE_HEADERS {
+        response.headers_mut().insert(HeaderName::from_static(name), HeaderValue::from_static(value));
+    }
+    response
+}
+
 fn add_public_base_path_redirect<S>(app: Router<S>, public_base_path: &str) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
@@ -429,6 +459,7 @@ fn add_mq_routes(router: Router<Arc<WebState>>) -> Router<Arc<WebState>> {
         .route("/mq/topics/delete", post(routes::mq::delete_topic))
         .route("/mq/topics/update-partitions", post(routes::mq::update_partitions))
         .route("/mq/topics/stats", post(routes::mq::get_topic_stats))
+        .route("/mq/topics/message-counts", post(routes::mq::get_topic_message_counts))
         .route("/mq/topics/internal-stats", post(routes::mq::get_topic_internal_stats))
         .route("/mq/topics/route", post(routes::mq::get_topic_route))
         .route("/mq/topics/alter-config", post(routes::mq::alter_topic_config))
@@ -484,6 +515,7 @@ fn add_mq_routes(router: Router<Arc<WebState>>) -> Router<Arc<WebState>> {
         .route("/mq/tokens/list", post(routes::mq::list_token_records))
         .route("/mq/monitoring/backlog", post(routes::mq::get_backlog))
         .route("/mq/monitoring/cluster-info", post(routes::mq::get_cluster_info))
+        .route("/mq/monitoring/broker-config", post(routes::mq::get_broker_config))
         .route("/mq/overview", post(routes::mq::get_overview))
         .route("/mq/nodes", post(routes::mq::list_nodes))
         .route("/mq/raw", post(routes::mq::raw_request))
@@ -569,6 +601,8 @@ async fn serve() -> Result<(), String> {
         ))
     };
 
+    app_state.set_honor_fixed_ssh_local_ports(true);
+
     // Password hash: env var takes priority, then database
     let password_disabled = std::env::var("DBX_DISABLE_PASSWORD")
         .map(|v| matches!(v.trim().to_lowercase().as_str(), "1" | "true" | "yes" | "on"))
@@ -586,6 +620,18 @@ async fn serve() -> Result<(), String> {
     };
 
     let public_base_path = normalize_public_base_path(std::env::var("DBX_PUBLIC_BASE_PATH").ok());
+
+    // `DBX_WEB_CAPTCHA` pins the policy for managed deployments; otherwise the
+    // value saved from `设置 → 安全` wins, and `auto` is the default.
+    let captcha_env_raw = std::env::var("DBX_WEB_CAPTCHA").ok();
+    let captcha_env_locked = captcha_env_raw.as_deref().is_some_and(|raw| !raw.trim().is_empty());
+    let captcha_mode = match captcha_env_raw.as_deref().filter(|raw| !raw.trim().is_empty()) {
+        Some(raw) => captcha::CaptchaMode::parse(raw),
+        None => match app_state.storage.load_web_login_captcha_mode().await.unwrap_or(None).as_deref() {
+            Some(stored) => captcha::CaptchaMode::parse(stored),
+            None => captcha::CaptchaMode::Auto,
+        },
+    };
 
     let demo_mode = demo::demo_mode_from_env();
 
@@ -615,6 +661,9 @@ async fn serve() -> Result<(), String> {
         managed_sql_previews: Default::default(),
         nacos_imports: RwLock::new(HashMap::new()),
         login_rate_limit: tokio::sync::Mutex::new(state::LoginRateLimit { fail_count: 0, locked_until: None }),
+        captchas: captcha::CaptchaStore::new(),
+        captcha_mode: tokio::sync::RwLock::new(captcha_mode),
+        captcha_env_locked,
         export_files: RwLock::new(HashMap::new()),
         ssh_prompts: Arc::new(ssh_prompt::SshPromptHub::new()),
         migration_ready: Arc::new(AtomicBool::new(migration_ready)),
@@ -623,6 +672,7 @@ async fn serve() -> Result<(), String> {
 
     ssh_prompt::install_web_ssh_prompt_bridge(web_state.ssh_prompts.clone());
     routes::sql_file::start_sql_file_cleanup(&web_state);
+    routes::connection::start_connection_idle_sweeper(&web_state);
 
     let backup_root = std::env::var_os("DBX_BACKUP_ROOT")
         .map(std::path::PathBuf::from)
@@ -646,6 +696,7 @@ async fn serve() -> Result<(), String> {
         // global limit so the extractor cannot buffer an unauthenticated DoS
         // body before any rate limiting runs.
         .route("/auth/login", post(auth::login).layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES)))
+        .route("/auth/captcha", get(auth::captcha))
         .route("/auth/check", get(auth::check))
         .route("/auth/setup", post(auth::setup).layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES)))
         .route("/auth/change-password", post(auth::change_password).layer(DefaultBodyLimit::max(AUTH_BODY_LIMIT_BYTES)))
@@ -653,6 +704,8 @@ async fn serve() -> Result<(), String> {
         // Connection
         .route("/connection/test", post(routes::connection::test_connection))
         .route("/connection/test-info", post(routes::connection::test_connection_with_info))
+        .route("/connection/change-expired-password", post(routes::connection::change_expired_password))
+        .route("/connection/parameters", post(routes::connection::connection_parameters))
         .route("/connection/test-ssh-tunnel", post(routes::connection::test_ssh_tunnel))
         .route("/connection/connect", post(routes::connection::connect_db))
         .route("/connection/database-info", post(routes::connection::connected_database_info))
@@ -665,6 +718,8 @@ async fn serve() -> Result<(), String> {
         .route("/connection/check-health", post(routes::connection::check_connection_health))
         .route("/connection/is-open", post(routes::connection::connection_is_open))
         .route("/connection/liveness-events", get(routes::connection::connection_liveness_events))
+        .route("/connection/idle-closed-events", get(routes::connection::connection_idle_closed_events))
+        .route("/events", get(routes::events::app_events))
         .route("/connection/prewarm", post(routes::connection::prewarm_connection))
         .route("/connection/session-credential-status", post(routes::connection::session_credential_status))
         .route("/connection/forget-session-credential", post(routes::connection::forget_session_credential))
@@ -677,6 +732,7 @@ async fn serve() -> Result<(), String> {
         .route("/connection/save", post(routes::connection::save_connections))
         .route("/connection/list", get(routes::connection::load_connections))
         .route("/connection/mcp/add", post(routes::connection::mcp_add_connection))
+        .route("/connection/mcp/update", post(routes::connection::mcp_update_connection))
         .route("/connection/mcp/duplicate", post(routes::connection::mcp_duplicate_connection))
         .route("/connection/mcp/remove", post(routes::connection::mcp_remove_connection))
         .route(
@@ -787,6 +843,8 @@ async fn serve() -> Result<(), String> {
         .route("/schema/mysql/auto-increment", get(routes::schema::get_mysql_table_auto_increment))
         .route("/schema/schemas", get(routes::schema::list_schemas))
         .route("/schema/tables", get(routes::schema::list_tables))
+        .route("/schema/table-children", get(routes::schema::list_table_children))
+        .route("/schema/table-comment", get(routes::schema::get_table_comment))
         .route("/schema/objects", get(routes::schema::list_objects))
         .route("/schema/object-statistics", get(routes::schema::list_object_statistics))
         .route("/schema/completion-objects", get(routes::schema::list_completion_objects))
@@ -794,6 +852,21 @@ async fn serve() -> Result<(), String> {
         .route("/schema/object-source", get(routes::schema::get_object_source))
         .route("/schema/event-info", get(routes::schema::get_event_info))
         .route("/schema/custom-type-details", get(routes::schema::get_custom_type_details))
+        .route("/schema/native-jobs/context", post(routes::native_jobs::open_context))
+        .route("/schema/native-jobs/list", post(routes::native_jobs::list))
+        .route("/schema/native-jobs/references", post(routes::native_jobs::references))
+        .route("/schema/native-jobs/read", post(routes::native_jobs::read))
+        .route("/schema/native-jobs/prepare", post(routes::native_jobs::prepare))
+        .route("/schema/native-jobs/apply", post(routes::native_jobs::apply))
+        .route("/schema/native-jobs/status", post(routes::native_jobs::status))
+        .route("/schema/native-jobs/cancel", post(routes::native_jobs::cancel))
+        .route("/schema/oracle-type-data", post(routes::schema::verify_oracle_type_data))
+        .route("/schema/oracle-type-evolution", post(routes::schema::prepare_oracle_type_evolution))
+        .route(
+            "/schema/oracle-type-management-snapshot",
+            get(routes::schema::get_oracle_type_management_snapshot)
+                .post(routes::schema::read_oracle_type_management_snapshot),
+        )
         .route("/schema/columns", get(routes::schema::list_columns))
         .route("/plugin/table-metadata", post(routes::schema::get_plugin_table_metadata))
         .route("/schema/all-columns", get(routes::schema::get_all_columns))
@@ -808,9 +881,17 @@ async fn serve() -> Result<(), String> {
         .route("/schema/partitions", get(routes::schema::list_partitions))
         .route("/schema/table-partition-status", get(routes::schema::get_table_partition_status))
         .route("/schema/table-partitioning", get(routes::schema::get_table_partitioning))
+        .route("/schema/doris-partitions", get(routes::schema::list_doris_partitions))
         .route("/schema/invalid-indexes", get(routes::schema::list_invalid_indexes))
         .route("/schema/subpartitions", get(routes::schema::list_subpartitions))
         .route("/schema/functions", get(routes::schema::list_functions))
+        .route("/schema/diff-routines", get(routes::schema::load_schema_diff_routines))
+        .route("/schema/routine-save", post(routes::schema::prepare_oracle_routine_save))
+        .route("/schema/routine-plan", post(routes::schema::prepare_oracle_routine_plan))
+        .route("/schema/routine-recovery", post(routes::schema::prepare_oracle_routine_recovery))
+        .route("/schema/routine-execute", post(routes::schema::execute_oracle_routine_operation))
+        .route("/schema/routine-operation", get(routes::schema::observe_oracle_routine_operation))
+        .route("/schema/routine-operation-references", post(routes::schema::update_oracle_routine_operation_references))
         .route("/schema/sequences", get(routes::schema::list_sequences))
         .route("/schema/rules", get(routes::schema::list_rules))
         .route("/schema/owners", get(routes::schema::list_owners))
@@ -843,6 +924,7 @@ async fn serve() -> Result<(), String> {
         .route("/tab-runtime-cache/prune", post(routes::tab_runtime_cache::prune_tab_runtime_cache))
         .route("/tab-runtime-cache/owner", delete(routes::tab_runtime_cache::delete_tab_runtime_cache_owner))
         // Query
+        .merge(routes::pl_debug::router())
         .route("/query/execute", post(routes::query::execute_query))
         .route("/query/execute-conditional-update", post(routes::query::execute_conditional_update))
         .route("/query/execute-multi", post(routes::query::execute_multi))
@@ -851,6 +933,8 @@ async fn serve() -> Result<(), String> {
         .route("/query/execute-in-transaction", post(routes::query::execute_in_transaction))
         .route("/query/execute-script-2pc", post(routes::query::execute_script_with_2pc))
         .route("/query/analyze-sql-references", post(routes::query::analyze_sql_references))
+        .route("/query/analyze-sql-syntax", post(routes::query::analyze_sql_syntax))
+        .route("/query/analyze-sql-editor", post(routes::query::analyze_sql_editor))
         .route("/query/find-statement-at-cursor", post(routes::query::find_statement_at_cursor))
         .route("/query/prepare-pagination-plan", post(routes::query::prepare_query_pagination_execution_plan))
         .route("/query/build-sorted-sql", post(routes::query::build_sorted_query_sql))
@@ -865,12 +949,15 @@ async fn serve() -> Result<(), String> {
         .route("/query/build-create-user-sql", post(routes::query::build_create_user_sql))
         .route("/query/build-table-select-sql", post(routes::query::build_table_select_sql))
         .route("/query/build-database-search-sql", post(routes::query::build_database_search_sql))
+        .route("/query/build-database-search-columns-sql", post(routes::query::build_database_search_columns_sql))
+        .route("/query/build-database-search-probe-sql", post(routes::query::build_database_search_probe_sql))
         .route("/query/build-database-structure-search-sql", post(routes::query::build_database_structure_search_sql))
         .route("/query/supports-database-structure-search", post(routes::query::supports_database_structure_search))
         .route("/query/build-search-result-where", post(routes::query::build_search_result_where))
         .route("/query/build-rename-object-sql", post(routes::query::build_rename_object_sql))
         .route("/query/build-rename-database-sql", post(routes::query::build_rename_database_sql))
         .route("/query/build-rename-database-preflight-sql", post(routes::query::build_rename_database_preflight_sql))
+        .route("/query/build-mysql-rename-database-sql", post(routes::query::build_mysql_rename_database_sql))
         .route("/query/build-create-database-sql", post(routes::query::build_create_database_sql))
         .route("/query/build-sqlite-attach-database-sql", post(routes::query::build_sqlite_attach_database_sql))
         .route("/query/build-drop-object-sql", post(routes::query::build_drop_object_sql))
@@ -886,20 +973,24 @@ async fn serve() -> Result<(), String> {
         .route("/query/build-drop-schema-sql", post(routes::query::build_drop_schema_sql))
         .route("/query/build-duplicate-table-structure-sql", post(routes::query::build_duplicate_table_structure_sql))
         .route("/query/build-copy-table-data-sql", post(routes::query::build_copy_table_data_sql))
+        .route("/query/build-oracle-type-management-sql", post(routes::query::build_oracle_type_management_sql))
         .route(
             "/query/build-executable-object-source-statements",
             post(routes::query::build_executable_object_source_statements),
         )
+        .route("/query/build-new-object-source-statements", post(routes::query::build_new_object_source_statements))
         .route(
             "/query/validate-oracle-executable-object-source",
             post(routes::query::validate_oracle_executable_object_source),
         )
+        .route("/query/prepare-oracle-trigger-sql", post(routes::query::prepare_oracle_trigger_sql))
         .route(
             "/query/fingerprint-oracle-routine-object-source",
             post(routes::query::fingerprint_oracle_routine_object_source),
         )
         .route("/query/build-executable-object-source-sql", post(routes::query::build_executable_object_source_sql))
         .route("/query/build-editable-object-source", post(routes::query::build_editable_object_source))
+        .route("/query/build-oracle-object-export-sql", post(routes::query::build_oracle_object_export_sql))
         .route(
             "/query/build-routine-rename-object-source-statements",
             post(routes::query::build_routine_rename_object_source_statements),
@@ -983,7 +1074,11 @@ async fn serve() -> Result<(), String> {
         .route("/redis/list-databases", post(routes::redis::list_databases))
         .route("/redis/scan-keys", post(routes::redis::scan_keys))
         .route("/redis/scan-keys-batch", post(routes::redis::scan_keys_batch))
+        .route("/redis/key-metadata-batch", post(routes::redis::key_metadata_batch))
         .route("/redis/scan-values", post(routes::redis::scan_values))
+        .route("/redis/value-scan/start", post(routes::redis::start_value_scan))
+        .route("/redis/value-scan/next", post(routes::redis::next_value_scan))
+        .route("/redis/value-scan/cancel", post(routes::redis::cancel_value_scan))
         .route("/redis/get-value", post(routes::redis::get_value))
         .route("/redis/get-raw-value", post(routes::redis::get_raw_value))
         .route("/redis/get-ttl", post(routes::redis::get_ttl))
@@ -1212,6 +1307,7 @@ async fn serve() -> Result<(), String> {
         .route("/vector/drop-collection", post(routes::vector::drop_collection))
         .route("/vector/rename-collection", post(routes::vector::rename_collection))
         .route("/mongo/create-database", post(routes::mongo::create_database))
+        .route("/mongo/create-collection", post(routes::mongo::create_collection))
         .route("/mongo/drop-database", post(routes::mongo::drop_database))
         .route("/mongo/drop-collection", post(routes::mongo::drop_collection))
         .route("/mongo/rename-collection", post(routes::mongo::rename_collection))
@@ -1357,6 +1453,8 @@ async fn serve() -> Result<(), String> {
         .route("/ai/config-item", post(routes::ai::save_ai_config_item))
         .route("/ai/config/{config_id}", delete(routes::ai::delete_ai_config))
         .route("/ai/conversation", post(routes::ai::save_ai_conversation))
+        .route("/ai/conversation/plugin-connections", post(routes::ai::update_ai_conversation_plugin_connections))
+        .route("/ai/conversation/pin", post(routes::ai::save_ai_conversation_pin))
         .route("/ai/conversations", get(routes::ai::load_ai_conversations))
         .route("/ai/conversation/{id}", delete(routes::ai::delete_ai_conversation))
         .route("/ai/complete", post(routes::ai::ai_complete))
@@ -1421,6 +1519,7 @@ async fn serve() -> Result<(), String> {
                 .layer(DefaultBodyLimit::max(routes::sql_file::sql_file_upload_hard_cap_bytes())),
         )
         .route("/sql-file/execute", post(routes::sql_file::execute_sql_file))
+        .route("/sql-file/preview/refresh", post(routes::sql_file::refresh_sql_file_preview))
         .route("/sql-file/preview/release", post(routes::sql_file::release_sql_file_preview))
         .route("/sql-file/tables", post(routes::sql_file::inspect_sql_file_tables))
         .route("/sql-file/progress/{executionId}", get(routes::sql_file::sql_file_progress))
@@ -1444,6 +1543,8 @@ async fn serve() -> Result<(), String> {
         .route("/version", get(routes::update::get_version))
         .route("/update/check", get(routes::update::check_for_updates))
         .route("/changelog", get(routes::update::fetch_changelog))
+        .route("/changelog/index", get(routes::update::fetch_changelog_index))
+        .route("/changelog/releases/{tag}", get(routes::update::fetch_changelog_release))
         // Layout
         .route("/layout/sidebar", post(routes::layout::save_sidebar_layout).get(routes::layout::load_sidebar_layout))
         .route(
@@ -1463,6 +1564,18 @@ async fn serve() -> Result<(), String> {
             "/app-settings/mcp-policy",
             get(routes::app_settings::load_mcp_global_policy).put(routes::app_settings::save_mcp_global_policy),
         )
+        .route(
+            "/app-settings/web-login-captcha",
+            get(routes::app_settings::load_web_login_captcha).put(routes::app_settings::save_web_login_captcha),
+        )
+        .route("/app-settings/mcp-tool-catalog", get(routes::app_settings::load_mcp_tool_catalog))
+        .route("/app-settings/mcp-access-policy", get(routes::app_settings::load_mcp_access_policy))
+        .route("/app-settings/mcp-access-policy/recover", post(routes::app_settings::reset_invalid_mcp_access_policy))
+        .route("/app-settings/mcp-access-policy/plugin-scope", put(routes::app_settings::set_mcp_plugin_scope_rule))
+        .route("/app-settings/plugin-mcp", get(routes::app_settings::list_plugin_mcp_views))
+        .route("/app-settings/plugin-mcp/view", post(routes::app_settings::load_plugin_mcp_view))
+        .route("/app-settings/plugin-mcp/scopes", post(routes::app_settings::list_plugin_mcp_scopes))
+        .route("/app-settings/plugin-mcp/grant", put(routes::app_settings::save_plugin_mcp_grant))
         .route("/app-settings/mcp-http-status", get(routes::app_settings::load_web_mcp_http_status))
         .route("/app-settings/mcp-http", put(routes::app_settings::save_web_mcp_http_settings))
         .route("/app-settings/mcp-http/rotate-token", post(routes::app_settings::rotate_web_mcp_token))
@@ -1510,10 +1623,20 @@ async fn serve() -> Result<(), String> {
         .route("/cloud-sync/catalog/local", post(routes::cloud_sync::cloud_sync_local_catalog))
         .route("/cloud-sync/webdav/inspect", post(routes::cloud_sync::webdav_sync_inspect))
         .route("/cloud-sync/webdav/download", post(routes::cloud_sync::webdav_sync_download))
+        .route("/cloud-sync/s3/test", post(routes::cloud_sync::s3_sync_test))
+        .route("/cloud-sync/s3/secret-status", post(routes::cloud_sync::s3_secret_status))
+        .route("/cloud-sync/s3/save-secret", post(routes::cloud_sync::save_s3_saved_secret))
+        .route("/cloud-sync/s3/forget-secret", post(routes::cloud_sync::forget_s3_saved_secret))
+        .route("/cloud-sync/s3/upload", post(routes::cloud_sync::s3_sync_upload))
+        .route("/cloud-sync/s3/inspect", post(routes::cloud_sync::s3_sync_inspect))
+        .route("/cloud-sync/s3/download", post(routes::cloud_sync::s3_sync_download))
         .route("/cloud-sync/snippet/test", post(routes::cloud_sync::snippet_sync_test))
         .route("/cloud-sync/snippet/token-status", post(routes::cloud_sync::snippet_token_status))
         .route("/cloud-sync/snippet/save-token", post(routes::cloud_sync::save_snippet_saved_token))
         .route("/cloud-sync/snippet/forget-token", post(routes::cloud_sync::forget_snippet_saved_token))
+        .route("/cloud-sync/snippet/passphrase-status", post(routes::cloud_sync::snippet_passphrase_status))
+        .route("/cloud-sync/snippet/save-passphrase", post(routes::cloud_sync::save_snippet_saved_passphrase))
+        .route("/cloud-sync/snippet/forget-passphrase", post(routes::cloud_sync::forget_snippet_saved_passphrase))
         .route("/cloud-sync/snippet/settings", post(routes::cloud_sync::snippet_sync_settings))
         .route("/cloud-sync/snippet/save-id", post(routes::cloud_sync::save_snippet_sync_id))
         .route("/cloud-sync/snippet/retry-legacy-cleanup", post(routes::cloud_sync::retry_snippet_legacy_cleanup))
@@ -1565,6 +1688,11 @@ async fn serve() -> Result<(), String> {
         }
     };
     app = mount_static_assets(app, &public_base_path, static_source);
+    // Outermost layer so the scanner-visible headers land on API responses,
+    // static assets and error pages alike (#15439). Keep every route, nested
+    // router and fallback mounted above this line: anything added below would
+    // silently escape the headers.
+    app = app.layer(middleware::from_fn(security_headers));
 
     // Bind address
     let port: u16 = std::env::var("DBX_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(4224);
@@ -1588,8 +1716,11 @@ async fn serve() -> Result<(), String> {
     }
     if password_disabled {
         tracing::info!("Password protection is disabled");
-    } else if std::env::var("DBX_PASSWORD").is_ok() {
-        tracing::info!("Password protection is enabled");
+    } else {
+        if std::env::var("DBX_PASSWORD").is_ok() {
+            tracing::info!("Password protection is enabled");
+        }
+        tracing::info!("Login captcha mode: {}", captcha_mode.as_str());
     }
     if !password_viewer_enabled {
         tracing::info!("Saved connection password viewing is disabled");
@@ -1679,8 +1810,9 @@ async fn serve() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        mount_static_assets, normalize_public_base_path, password_viewer_enabled_from_env, web_agent_dir_from_env,
-        web_body_limit_bytes_from_value, web_compression_predicate, StaticSource, XLSX_CONTENT_TYPE,
+        mount_static_assets, normalize_public_base_path, password_viewer_enabled_from_env, security_headers,
+        web_agent_dir_from_env, web_body_limit_bytes_from_value, web_compression_predicate, StaticSource,
+        SECURITY_RESPONSE_HEADERS, XLSX_CONTENT_TYPE,
     };
     use crate::routes::table_import;
     use axum::body::Body;
@@ -1733,6 +1865,54 @@ mod tests {
 
     fn compression_response(content_type: &str) -> Response<Body> {
         Response::builder().header(CONTENT_TYPE, content_type).body(Body::from(vec![b'x'; 64])).unwrap()
+    }
+
+    /// The header set the browser hardening scan looks for (#15439), kept
+    /// literal so renaming or dropping one fails here instead of only in the
+    /// scanner.
+    const EXPECTED_SECURITY_RESPONSE_HEADERS: [(&str, &str); 7] = [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "SAMEORIGIN"),
+        ("referrer-policy", "strict-origin-when-cross-origin"),
+        ("x-xss-protection", "0"),
+        ("x-download-options", "noopen"),
+        ("x-permitted-cross-domain-policies", "none"),
+        ("strict-transport-security", "max-age=31536000"),
+    ];
+
+    #[test]
+    fn security_response_headers_cover_the_reported_set() {
+        use axum::http::header::{HeaderName, HeaderValue};
+
+        assert_eq!(SECURITY_RESPONSE_HEADERS, EXPECTED_SECURITY_RESPONSE_HEADERS);
+        for (name, value) in EXPECTED_SECURITY_RESPONSE_HEADERS {
+            HeaderName::from_static(name);
+            HeaderValue::from_static(value);
+        }
+    }
+
+    #[tokio::test]
+    async fn security_headers_land_on_every_response() {
+        let router =
+            Router::new().route("/api/ok", get(|| async { "ok" })).layer(axum::middleware::from_fn(security_headers));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        for (path, status) in [("/api/ok", StatusCode::OK), ("/missing", StatusCode::NOT_FOUND)] {
+            let response = client.get(format!("http://{address}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), status, "{path}");
+            for (name, expected) in EXPECTED_SECURITY_RESPONSE_HEADERS {
+                assert_eq!(
+                    response.headers().get(name).and_then(|value| value.to_str().ok()),
+                    Some(expected),
+                    "{path} is missing {name}"
+                );
+            }
+        }
+
+        server.abort();
     }
 
     #[test]

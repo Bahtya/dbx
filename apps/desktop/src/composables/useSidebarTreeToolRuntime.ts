@@ -5,6 +5,11 @@ import type { useSettingsStore } from "@/stores/settingsStore";
 import type { TreeNode } from "@/types/database";
 import { allDatabasesExportSourceForNode, databaseExportSourceForNode, sidebarSameSchemaStructureTargets } from "@/lib/sidebar/sidebarExportRuntime";
 import { schemaDiffRoutineKey } from "@/lib/schema/schemaDiffRoutine";
+import { schemaIndexIsSameOwner, schemaIndexNodeIdentity } from "@/lib/table/schemaIndexNavigation";
+import { supportsSchemaIndexManagement } from "@/lib/database/databaseObjectCapabilities";
+import { effectiveDatabaseTypeForConnection } from "@/lib/database/jdbcDialect";
+import { connectionIsEffectivelyReadOnly } from "@/lib/database/readOnlyWriteAccess";
+import { hasTableStructureDatabaseContext } from "@/lib/table/tableStructureCapabilities";
 
 interface SidebarTreeToolRuntimeOptions {
   activeNode: ShallowRef<TreeNode>;
@@ -78,6 +83,7 @@ export function useSidebarTreeToolRuntime(options: SidebarTreeToolRuntimeOptions
     connectionStore.diagramSource = {
       connectionId: node.connectionId,
       database: node.database,
+      catalog: node.catalog,
       schema: node.schema,
       tableName: tableNames?.length ? tableNames[0] : node.type === "table" ? node.label : undefined,
       tableNames,
@@ -183,9 +189,29 @@ export function useSidebarTreeToolRuntime(options: SidebarTreeToolRuntimeOptions
     connectionStore.damengDumpSource = { connectionId: node.connectionId, database: schema, mode };
   }
 
+  function openOracleDatapump(mode: "export" | "import") {
+    const node = activeNode.value;
+    if ((node.type !== "database" && node.type !== "schema") || !node.connectionId || !node.database) return;
+    // Oracle：选中的 schema（库节点则是当前连接用户）作为数据泵
+    // 对话框里导出 schema 的默认值。
+    const schema = node.type === "schema" && node.schema ? node.schema : node.database;
+    connectionStore.oracleDatapumpSource = { connectionId: node.connectionId, database: schema, mode };
+  }
+
   function openStructureEditor() {
     const node = activeNode.value;
-    if (!node.connectionId || !node.database) return;
+    if (!node.connectionId || !hasTableStructureDatabaseContext(connectionStore.getConfig(node.connectionId)?.db_type, node.database, node.schema)) return;
+    if (node.type === "index" && node.objectScope === "schema") {
+      const target = schemaIndexNodeIdentity(node);
+      const config = connectionStore.getConfig(node.connectionId);
+      if (!target || !config || !supportsSchemaIndexManagement(effectiveDatabaseTypeForConnection(config))) return;
+      if (schemaIndexIsSameOwner(target) && !connectionIsEffectivelyReadOnly(config)) {
+        queryStore.openTableStructure(node.connectionId, node.database, target.parentSchema, target.parentName, "indexes", { kind: "index", name: target.name, owner: target.schema }, node.catalog, "table", true);
+      } else {
+        queryStore.openObjectBrowser(node.connectionId, node.database, target.schema, node.catalog, undefined, false, "indexes", undefined, { view: target });
+      }
+      return;
+    }
     if (node.type === "table") {
       queryStore.openTableStructure(node.connectionId, node.database, node.schema, node.label, undefined, undefined, node.catalog);
       return;
@@ -220,6 +246,7 @@ export function useSidebarTreeToolRuntime(options: SidebarTreeToolRuntimeOptions
   return {
     openAllDatabasesExport,
     openDamengDump,
+    openOracleDatapump,
     openDataCompare,
     openDatabaseExport,
     openDatabaseSearch,

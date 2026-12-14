@@ -2,7 +2,7 @@
 import { computed, ref, shallowRef, nextTick, watch, onMounted, onBeforeUnmount, toRaw } from "vue";
 import { uuid } from "@/lib/common/utils";
 import { useI18n } from "vue-i18n";
-import { RefreshCw, Trash2, Plus, Save, ChevronDown, ChevronLeft, ChevronRight, Table2, Braces, X, Search, Wrench, Filter, Columns3, Columns3Cog, SquareDashed, Minus, Rows3, AlignLeft, AlignRight, EyeOff, Palette, Copy } from "@lucide/vue";
+import { RefreshCw, Trash2, Plus, Save, ChevronDown, ChevronLeft, ChevronRight, Table2, Braces, X, Search, Wrench, Filter, ArrowUpDown, Columns3, Columns3Cog, SquareDashed, Minus, Rows3, AlignLeft, AlignRight, EyeOff, Palette, Copy } from "@lucide/vue";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -11,8 +11,15 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import DangerConfirmDialog from "@/components/editor/DangerConfirmDialog.vue";
 import ErrorBanner from "@/components/ui/ErrorBanner.vue";
 import DataGrid from "@/components/grid/DataGrid.vue";
+import DataGridSortBuilder from "@/components/grid/DataGridSortBuilder.vue";
+import DataGridSortWorkbench from "@/components/grid/DataGridSortWorkbench.vue";
+import DataGridTextSortWorkbench from "@/components/grid/DataGridTextSortWorkbench.vue";
+import { useDataGridSortBuilder } from "@/composables/useDataGridSortBuilder";
+import { buildMongoSortInput, parseMongoFilterRules, parseMongoSortInput } from "@/lib/document/documentConditionSync";
+import MongoFilterHistoryMenu from "./MongoFilterHistoryMenu.vue";
 import DataGridColumnLayoutPopover from "@/components/grid/DataGridColumnLayoutPopover.vue";
 import DataGridFreezeFirstColumnControl from "@/components/grid/DataGridFreezeFirstColumnControl.vue";
+import DataGridZeroWidthCharsControl from "@/components/grid/DataGridZeroWidthCharsControl.vue";
 import DataGridCopyFormatControl from "@/components/grid/DataGridCopyFormatControl.vue";
 import DataGridEmptyColumnsControl from "@/components/grid/DataGridEmptyColumnsControl.vue";
 import DataGridFontFamilyControl from "@/components/grid/DataGridFontFamilyControl.vue";
@@ -21,9 +28,12 @@ import LightTooltip from "@/components/ui/LightTooltip.vue";
 import { Switch } from "@/components/ui/switch";
 import QueryLoadingState from "@/components/common/QueryLoadingState.vue";
 import * as api from "@/lib/backend/api";
+import { SnapshotCompletionError, type ExportReadControl } from "@/lib/export/snapshotCompletion";
 import type { DynamoDbIndexInfo, DynamoDbTableDescription } from "@/lib/backend/api";
 import { useConnectionStore } from "@/stores/connectionStore";
+import { connectionConfigFingerprint } from "@/lib/connection/connectionDatabaseInfo";
 import { getDataGridConditionSuggestionPosition, type DataGridConditionSuggestionPosition } from "@/lib/dataGrid/dataGridConditionSuggestionPosition";
+import { loadDataGridConditionHistory, rememberDataGridConditionHistory } from "@/lib/dataGrid/dataGridConditionHistory";
 import { clampSearchSplitWidth } from "@/lib/dataGrid/dataGridSearchSplit";
 import { documentViewerFontStyle } from "@/lib/document/documentViewerFontStyle";
 import { ELASTICSEARCH_DEFAULT_MAX_RESULT_WINDOW, clampDocumentPage, resetElasticsearchDocumentTotals, resolveElasticsearchDocumentTotals } from "@/lib/document/elasticsearchDocumentTotals";
@@ -39,6 +49,7 @@ import {
   documentFieldPathOptionsFromDocuments,
   documentFieldPathTreeFromDocuments,
   flattenDocumentFieldPathTree,
+  mongoFilterDateSamplesByPathFromDocuments,
   searchDocumentFieldPathTree,
   documentFilterModeNeedsValue,
   documentFilterModeOptionsFor,
@@ -86,8 +97,10 @@ import {
   mongoDocumentDisplayValue,
   mongoDocumentGridValue,
   mongoDocumentGridColumnTypes,
+  formatMongoDeleteIdCondition,
   mongoDocumentIdForGrid,
   parseMongoDocumentInputValue,
+  serializeMongoDeleteId,
   serializeMongoDocumentId,
   type MongoInputValue,
 } from "@/lib/mongo/mongoDocumentValues";
@@ -104,6 +117,7 @@ import {
   type MongoDocumentQueryKind,
 } from "@/lib/mongo/mongoCompletion";
 import { mongoDocumentsToQueryResult } from "@/lib/mongo/mongoShellCommand";
+import { handleMongoQueryInputBrackets } from "@/lib/mongo/mongoQueryInputBrackets";
 import type { GridNewRowMeta } from "@/lib/dataGrid/gridNewRowPlacement";
 import { normalizeResultPageSize } from "@/lib/dataGrid/paginationPageSize";
 import { documentDataGridColumnLayoutScopeKey } from "@/lib/dataGrid/dataGridColumnLayoutStorage";
@@ -196,6 +210,10 @@ const viewMode = computed<ViewMode>({
   set: (value) => settingsStore.updateEditorSettings({ mongoViewMode: value }),
 });
 const filterInput = ref(restoredDocumentBrowserState?.filterInput ?? "");
+const filterEnabled = ref(restoredDocumentBrowserState?.filterEnabled ?? true);
+const mongoFilterHistory = ref<string[]>([]);
+const elasticsearchTextSearch = ref(restoredDocumentBrowserState?.elasticsearchTextSearch ?? "");
+const elasticsearchTextInput = ref(elasticsearchTextSearch.value);
 const sortInput = ref(restoredDocumentBrowserState?.sortInput ?? "");
 const localColumnFilters = ref<SerializedDataGridLocalColumnFilters>(restoredDocumentBrowserState?.localColumnFilters ?? {});
 const localColumnFilterColumns = ref<string[] | undefined>(restoredDocumentBrowserState?.localColumnFilterColumns);
@@ -390,6 +408,8 @@ function persistDocumentBrowserState(options: { includeData?: boolean } = {}) {
   if (!props.stateKey) return;
   saveDocumentBrowserState(props.stateKey, {
     filterInput: filterInput.value,
+    filterEnabled: filterEnabled.value,
+    elasticsearchTextSearch: elasticsearchTextSearch.value || undefined,
     sortInput: sortInput.value,
     appliedDocumentFilter: appliedDocumentFilter.value,
     documentFilterRules: documentFilterRules.value,
@@ -414,7 +434,7 @@ function handleLocalColumnFiltersChange(filters: SerializedDataGridLocalColumnFi
 // changed query means the local-filter snapshot no longer describes what the
 // user is looking at.
 watch(
-  [filterInput, sortInput, appliedDocumentFilter],
+  [filterInput, filterEnabled, elasticsearchTextSearch, sortInput, appliedDocumentFilter],
   () => {
     localColumnFilters.value = {};
     localColumnFilterColumns.value = undefined;
@@ -462,8 +482,7 @@ if (restoredDocumentData) {
 }
 
 const elasticsearchMappingFields = ref<ColumnInfo[]>([]);
-function elasticsearchGridColumnTypesFor(columns: readonly string[]): string[] {
-  const mappingTypes = elasticsearchFieldTypes.value;
+function elasticsearchGridColumnTypesFor(columns: readonly string[], mappingTypes = elasticsearchFieldTypes.value): string[] {
   return columns.map((column) => {
     // Elasticsearch metadata fields are not part of an index mapping, but they
     // are textual identifiers in the document grid just like mapped keywords.
@@ -474,8 +493,8 @@ function elasticsearchGridColumnTypesFor(columns: readonly string[]): string[] {
 const elasticsearchGridColumnTypes = computed(() => elasticsearchGridColumnTypesFor(lastGridColumns.value));
 const solrSchemaFields = ref<ColumnInfo[]>([]);
 const solrFieldTypes = computed(() => new Map(solrSchemaFields.value.map((field) => [field.name, field.data_type])));
-function solrGridColumnTypesFor(columns: readonly string[]): string[] {
-  return columns.map((column) => (column === "_id" ? "string" : (solrFieldTypes.value.get(column) ?? "")));
+function solrGridColumnTypesFor(columns: readonly string[], fieldTypes = solrFieldTypes.value): string[] {
+  return columns.map((column) => (column === "_id" ? "string" : (fieldTypes.get(column) ?? "")));
 }
 const solrGridColumnTypes = computed(() => solrGridColumnTypesFor(lastGridColumns.value));
 const dynamodbTableDescription = ref<DynamoDbTableDescription | null>(null);
@@ -519,9 +538,22 @@ const documentFilterComposingEditors = new Set<string>();
 const documentFilterCompositionEndedAt = new Map<string, number>();
 const DOCUMENT_FILTER_IME_COMPOSITION_END_GRACE_MS = 120;
 
+/// MongoDB documents are routinely hundreds of KB, so one large page can turn
+/// into a multi-hundred-megabyte IPC payload that the webview takes tens of
+/// seconds to materialize (or never finishes parsing at all). Pages are fetched
+/// in chunks of this size instead, which keeps every round trip small and lets
+/// the first chunk land — and the filter builder get its field list — long
+/// before the last one arrives (#16206).
+const DOCUMENT_FETCH_CHUNK_SIZE = 200;
+
 const selectedDoc = computed(() => {
   if (selectedIdx.value === null) return null;
   return documents.value[selectedIdx.value] ?? null;
+});
+const documentViewerText = computed(() => {
+  if (documentStoreProvider.value.kind !== "mongodb" || selectedIdx.value === null || !mongoCopyDocumentsAvailable.value) return editJson.value;
+  const document = copyDocuments.value[selectedIdx.value];
+  return document ? formatMongoShellLiteral(document, { pretty: true }) : editJson.value;
 });
 const selectedDocumentIdLabel = computed(() => {
   if (isNew.value) return "New";
@@ -650,7 +682,7 @@ const gridResult = computed<QueryResult>(() => {
   };
 });
 
-async function exportAllDocumentStoreDocuments(onProgress?: (info: { rowsExported: number; totalRows: number | null }) => void): Promise<QueryResult | undefined> {
+function captureDocumentStoreExport(queued = true) {
   const kind = documentStoreProvider.value.kind;
   if (kind !== "mongodb" && kind !== "dynamodb" && kind !== "elasticsearch" && kind !== "solr") return undefined;
 
@@ -662,71 +694,119 @@ async function exportAllDocumentStoreDocuments(onProgress?: (info: { rowsExporte
   const exportSettings = settingsStore.editorSettings;
   const batchSize = Math.max(1, Math.trunc(exportSettings.exportBatchSize));
   const rowLimit = exportSettings.exportRowLimitEnabled ? Math.max(0, Math.trunc(exportSettings.exportRowLimit)) : kind === "dynamodb" ? DYNAMODB_DEFAULT_EXPORT_ROW_LIMIT : Number.POSITIVE_INFINITY;
-  const exportExecutionId = uuid();
-  const exportStartedAt = performance.now();
-  const exportedDocuments: JsonRecord[] = [];
-  let exportedCopyDocuments: JsonRecord[] | undefined = kind === "mongodb" ? [] : undefined;
-  let totalRows: number | null = null;
-  let cursor: string | undefined;
-  let lastCursor: string | undefined;
-  const seenCursors = new Set<string>();
+  const fallbackColumns = [...gridResult.value.columns];
+  const mappingTypes = new Map(elasticsearchFieldTypes.value);
+  const fieldTypes = new Map(solrFieldTypes.value);
+  const config = queued ? connectionStore.getConfig(connectionId) : undefined;
+  const fingerprint = config ? connectionConfigFingerprint(config) : undefined;
 
-  try {
-    while (exportedDocuments.length < rowLimit) {
-      const requestLimit = Math.min(batchSize, kind === "dynamodb" ? 1000 : kind === "elasticsearch" ? ELASTICSEARCH_DEFAULT_MAX_RESULT_WINDOW : Number.POSITIVE_INFINITY, rowLimit - exportedDocuments.length);
-      if (requestLimit <= 0) break;
-      if (cursor) lastCursor = cursor;
-      const result = await api.documentFindDocuments(connectionId, database, collection, kind === "dynamodb" || kind === "elasticsearch" ? 0 : exportedDocuments.length, requestLimit, filter, undefined, sort, undefined, exportExecutionId, cursor, kind === "elasticsearch");
-      const pageDocuments = result.documents.slice(0, requestLimit).map(asRecord);
-      exportedDocuments.push(...pageDocuments);
+  return async (onProgress?: (info: { rowsExported: number; totalRows: number | null }) => void, control?: ExportReadControl): Promise<QueryResult | undefined> => {
+    let unknownError: SnapshotCompletionError | undefined;
+    const check = () => {
+      if (unknownError) throw unknownError;
+      if (control?.signal.aborted) throw new SnapshotCompletionError("cancelled", "Export cancelled");
+      if (queued) {
+        const current = connectionStore.getConfig(connectionId);
+        if (!current || connectionConfigFingerprint(current) !== fingerprint) throw new Error(t("exportProgress.connectionChanged"));
+      }
+    };
+    try {
+      check();
+      if (queued) {
+        await connectionStore.ensureConnected(connectionId);
+        check();
+      }
+      const exportExecutionId = uuid();
+      const exportStartedAt = performance.now();
+      const exportedDocuments: JsonRecord[] = [];
+      let exportedCopyDocuments: JsonRecord[] | undefined = kind === "mongodb" ? [] : undefined;
+      let totalRows: number | null = null;
+      let cursor: string | undefined;
+      let lastCursor: string | undefined;
+      const seenCursors = new Set<string>();
 
-      if (kind === "mongodb" && exportedCopyDocuments) {
-        if (result.extended_documents?.length === result.documents.length) {
-          exportedCopyDocuments.push(...result.extended_documents.slice(0, pageDocuments.length).map(asRecord));
-        } else {
-          exportedCopyDocuments = undefined;
+      try {
+        while (exportedDocuments.length < rowLimit) {
+          check();
+          const requestLimit = Math.min(batchSize, kind === "dynamodb" ? 1000 : kind === "elasticsearch" ? ELASTICSEARCH_DEFAULT_MAX_RESULT_WINDOW : Number.POSITIVE_INFINITY, rowLimit - exportedDocuments.length);
+          if (requestLimit <= 0) break;
+          if (cursor) lastCursor = cursor;
+          const result = await api.documentFindDocuments(connectionId, database, collection, kind === "dynamodb" || kind === "elasticsearch" ? 0 : exportedDocuments.length, requestLimit, filter, undefined, sort, undefined, exportExecutionId, cursor, kind === "elasticsearch").catch((error) => {
+            if (!queued) throw error;
+            unknownError = new SnapshotCompletionError("unknown", error instanceof Error ? error.message : String(error));
+            throw unknownError;
+          });
+          if (queued && result.next_cursor) lastCursor = result.next_cursor;
+          check();
+          const pageDocuments = result.documents.slice(0, requestLimit).map(asRecord);
+          exportedDocuments.push(...pageDocuments);
+
+          if (kind === "mongodb" && exportedCopyDocuments) {
+            if (result.extended_documents?.length === result.documents.length) {
+              exportedCopyDocuments.push(...result.extended_documents.slice(0, pageDocuments.length).map(asRecord));
+            } else {
+              exportedCopyDocuments = undefined;
+            }
+          }
+
+          if ((kind === "mongodb" || kind === "elasticsearch" || kind === "solr") && result.total_is_exact !== false) totalRows = Math.min(result.total, rowLimit);
+          onProgress?.({ rowsExported: exportedDocuments.length, totalRows });
+
+          if (kind === "dynamodb" || kind === "elasticsearch") {
+            cursor = result.next_cursor;
+            if (!cursor) break;
+            if (seenCursors.has(cursor)) throw new Error(kind === "dynamodb" ? t("dynamodb.repeatedCursor") : "Elasticsearch cursor repeated during export");
+            seenCursors.add(cursor);
+            continue;
+          }
+
+          const reachedExactTotal = result.total_is_exact !== false && exportedDocuments.length >= result.total;
+          if (pageDocuments.length === 0 || pageDocuments.length < requestLimit || reachedExactTotal) break;
+        }
+      } finally {
+        if (kind === "elasticsearch") {
+          const cursorToClose = lastCursor ?? cursor;
+          if (cursorToClose) {
+            if (queued) {
+              try {
+                await api.closeQuerySession(connectionId, database, cursorToClose);
+              } catch (error) {
+                unknownError ??= new SnapshotCompletionError("unknown", error instanceof Error ? error.message : String(error));
+              }
+            } else void closeElasticsearchCursor(cursorToClose);
+          }
+        }
+      }
+      if (unknownError) throw unknownError;
+
+      if (kind === "dynamodb" || kind === "elasticsearch") {
+        const truncatedByLimit = !!cursor && exportedDocuments.length >= rowLimit;
+        totalRows = truncatedByLimit ? null : exportedDocuments.length;
+        onProgress?.({ rowsExported: exportedDocuments.length, totalRows });
+        if (truncatedByLimit) {
+          toast(kind === "dynamodb" ? t("dynamodb.exportLimitReached", { count: rowLimit }) : `Elasticsearch export limit reached (${rowLimit})`, 6000);
         }
       }
 
-      if ((kind === "mongodb" || kind === "elasticsearch" || kind === "solr") && result.total_is_exact !== false) totalRows = Math.min(result.total, rowLimit);
-      onProgress?.({ rowsExported: exportedDocuments.length, totalRows });
-
-      if (kind === "dynamodb" || kind === "elasticsearch") {
-        cursor = result.next_cursor;
-        if (!cursor) break;
-        if (seenCursors.has(cursor)) throw new Error(kind === "dynamodb" ? t("dynamodb.repeatedCursor") : "Elasticsearch cursor repeated during export");
-        seenCursors.add(cursor);
-        continue;
-      }
-
-      const reachedExactTotal = result.total_is_exact !== false && exportedDocuments.length >= result.total;
-      if (pageDocuments.length === 0 || pageDocuments.length < requestLimit || reachedExactTotal) break;
+      // Exports consume source text (CSV/SQL), not the live grid's BSON-faithful
+      // cell encoding, so every document store keeps plain JSON cells here.
+      const result = mongoDocumentsToQueryResult(exportedDocuments, performance.now() - exportStartedAt, totalRows ?? exportedDocuments.length, exportedCopyDocuments, totalRows !== null, { documentGridValues: false });
+      if (result.columns.length === 0) result.columns = fallbackColumns;
+      result.column_types = kind === "mongodb" ? mongoDocumentGridColumnTypes(exportedDocuments, result.columns) : kind === "elasticsearch" ? elasticsearchGridColumnTypesFor(result.columns, mappingTypes) : kind === "solr" ? solrGridColumnTypesFor(result.columns, fieldTypes) : undefined;
+      result.affected_rows = exportedDocuments.length;
+      result.truncated = (kind === "dynamodb" || kind === "elasticsearch") && !!cursor && exportedDocuments.length >= rowLimit;
+      result.has_more = result.truncated;
+      return result;
+    } catch (error) {
+      if (unknownError) throw unknownError;
+      if (!queued || error instanceof SnapshotCompletionError) throw error;
+      throw new SnapshotCompletionError("failed", error instanceof Error ? error.message : String(error));
     }
-  } finally {
-    if (kind === "elasticsearch") {
-      const cursorToClose = lastCursor ?? cursor;
-      if (cursorToClose) void closeElasticsearchCursor(cursorToClose);
-    }
-  }
+  };
+}
 
-  if (kind === "dynamodb" || kind === "elasticsearch") {
-    const truncatedByLimit = !!cursor && exportedDocuments.length >= rowLimit;
-    totalRows = truncatedByLimit ? null : exportedDocuments.length;
-    onProgress?.({ rowsExported: exportedDocuments.length, totalRows });
-    if (truncatedByLimit) {
-      toast(kind === "dynamodb" ? t("dynamodb.exportLimitReached", { count: rowLimit }) : `Elasticsearch export limit reached (${rowLimit})`, 6000);
-    }
-  }
-
-  // Exports consume source text (CSV/SQL), not the live grid's BSON-faithful
-  // cell encoding, so every document store keeps plain JSON cells here.
-  const result = mongoDocumentsToQueryResult(exportedDocuments, performance.now() - exportStartedAt, totalRows ?? exportedDocuments.length, exportedCopyDocuments, totalRows !== null, { documentGridValues: false });
-  if (result.columns.length === 0) result.columns = gridResult.value.columns;
-  result.column_types = kind === "mongodb" ? mongoDocumentGridColumnTypes(exportedDocuments, result.columns) : kind === "elasticsearch" ? elasticsearchGridColumnTypesFor(result.columns) : kind === "solr" ? solrGridColumnTypesFor(result.columns) : undefined;
-  result.affected_rows = exportedDocuments.length;
-  result.truncated = (kind === "dynamodb" || kind === "elasticsearch") && !!cursor && exportedDocuments.length >= rowLimit;
-  result.has_more = result.truncated;
-  return result;
+async function exportAllDocumentStoreDocuments(onProgress?: (info: { rowsExported: number; totalRows: number | null }) => void): Promise<QueryResult | undefined> {
+  return captureDocumentStoreExport(false)?.(onProgress);
 }
 const expandedDocumentFilterFieldPaths = ref<Set<string>>(new Set());
 const elasticsearchFieldTypes = computed(() => new Map(elasticsearchMappingFields.value.map((field) => [field.name, field.data_type])));
@@ -770,6 +850,12 @@ const documentFilterFieldOptions = computed(() => {
 });
 const documentFilterFieldRows = computed<DocumentFilterFieldTreeRow[]>(() => visibleDocumentFilterFieldRows(documentFilterFieldTree.value));
 const documentFilterFieldByPath = computed(() => new Map(flattenDocumentFieldPathTree(documentFilterFieldTree.value).map((node) => [node.path, node])));
+const mongoFilterDateSamplesByPath = computed(() => {
+  if (documentStoreProvider.value.kind !== "mongodb" || !mongoCopyDocumentsAvailable.value) return new Map<string, unknown>();
+  // Display documents represent BSON dates as text. Use the paired Extended JSON
+  // for date inference and keep the existing inference for other BSON types.
+  return mongoFilterDateSamplesByPathFromDocuments(copyDocuments.value);
+});
 const documentStructuredFilterCount = computed(() => {
   if (!appliedDocumentFilter.value) return 0;
   if (documentStoreProvider.value.kind !== "elasticsearch") return 1;
@@ -783,8 +869,98 @@ const documentStructuredFilterCount = computed(() => {
   }, 0);
 });
 const currentDocumentFilterModeOptions = computed(() => documentFilterModeOptionsFor(documentStoreProvider.value.kind));
+const documentSortBuilder = useDataGridSortBuilder({
+  columns: documentFilterFieldOptions,
+  cacheKey: () => props.stateKey ?? "",
+  scopeKey: () => JSON.stringify([props.connectionId, props.database, props.collection]),
+});
+const documentSortRules = documentSortBuilder.rules;
+const documentSortBuilderOpen = documentSortBuilder.open;
+const documentSortView = computed(() => settingsStore.editorSettings.dataGridFilterEditorView ?? "quick");
+const documentSortPreview = computed(() => buildMongoSortInput(documentSortRules.value) ?? sortInput.value);
+const documentPrimarySort = computed(() => parseMongoSortInput(sortInput.value)?.[0]);
+const documentFilterTextDraft = ref<string>();
+watch(
+  [filterInput, appliedDocumentFilter],
+  () => {
+    documentFilterTextDraft.value = undefined;
+  },
+  { flush: "sync" },
+);
+const displayedDocumentFilter = computed({
+  get: () => {
+    if (documentFilterTextDraft.value !== undefined) return documentFilterTextDraft.value;
+    if (documentStoreProvider.value.kind !== "mongodb" || !appliedDocumentFilter.value) return filterInput.value;
+    try {
+      return currentDocumentFilterJson(filterInput.value, appliedDocumentFilter.value, "mongodb") ?? "";
+    } catch {
+      return filterInput.value;
+    }
+  },
+  set: (value: string) => {
+    if (documentStoreProvider.value.kind !== "mongodb") {
+      filterInput.value = value;
+      return;
+    }
+    let filter: Record<string, unknown> | undefined;
+    try {
+      filter = JSON.parse(currentDocumentFilterJson(value, null, "mongodb") ?? "{}");
+    } catch {
+      // Keep incomplete text editable; validation runs when the user applies it.
+    }
+    const rules = filter ? parseMongoFilterRules(filter) : undefined;
+    documentFilterRules.value = rules?.map((rule) => ({ ...rule, id: uuid() })) ?? [];
+    appliedDocumentFilter.value = rules?.length ? filter! : null;
+    filterInput.value = rules?.length ? "" : value;
+    documentFilterTextDraft.value = value;
+  },
+});
+
+watch(
+  sortInput,
+  (value) => {
+    if (documentStoreProvider.value.kind !== "mongodb") return;
+    const rules = parseMongoSortInput(value);
+    if (buildMongoSortInput(documentSortRules.value) !== (value.trim() || "{}")) documentSortRules.value = rules?.map((rule) => ({ ...rule, id: uuid() })) ?? [];
+    documentSortBuilder.markApplied(value);
+  },
+  { immediate: true },
+);
+
+watch(
+  [documentSortView, () => settingsStore.editorSettings.dataGridKeepFilterEditorExpanded],
+  ([view, expanded]) => {
+    documentSortBuilder.setOpen(view !== "quick" && expanded === true);
+  },
+  { immediate: true },
+);
+
+function applyDocumentSortRules() {
+  const sort = buildMongoSortInput(documentSortRules.value);
+  if (!sort || sort === "{}") {
+    toast(t("grid.sortBuilderCompleteRuleFirst"));
+    return;
+  }
+  sortInput.value = sort;
+  if (documentSortView.value === "quick") documentSortBuilder.setOpen(false);
+  applyFilter();
+}
+
+function applyOnlyDocumentSortRule(id: string) {
+  documentSortBuilder.enableOnlyRule(id);
+  applyDocumentSortRules();
+}
+
+function clearDocumentSortRules() {
+  documentSortBuilder.clear();
+  sortInput.value = "";
+  applyFilter();
+}
 const documentLoadingLabelKey = computed(() => (documentLoadCancelling.value ? "common.stopping" : "common.loading"));
 let documentLoadingTimer: ReturnType<typeof setInterval> | undefined;
+/// Backend execution id of the in-flight document request (a chunk of the page
+/// when the page is fetched in pieces); user cancel targets this one.
+let activeDocumentChunkExecutionId = "";
 
 function createDocumentFilterRule(): DocumentFilterRule {
   const fieldName = documentFilterFieldOptions.value[0] ?? "";
@@ -997,8 +1173,13 @@ function resetElasticsearchPagination() {
 }
 
 function currentDocumentFilter(): string | undefined {
-  const filter = currentDocumentFilterJson(filterInput.value, appliedDocumentFilter.value, documentStoreProvider.value.kind);
-  if (documentStoreProvider.value.kind !== "dynamodb" || dynamodbIndexName.value === "__table__") return filter;
+  const kind = documentStoreProvider.value.kind;
+  const filter = filterEnabled.value ? currentDocumentFilterJson(filterInput.value, appliedDocumentFilter.value, kind) : undefined;
+  if (kind === "elasticsearch" && elasticsearchTextSearch.value) {
+    const textFilter = elasticsearchStructuredFilter({ query_string: { query: elasticsearchTextSearch.value, lenient: true } });
+    return JSON.stringify(filter ? { $and: [JSON.parse(filter), textFilter] } : textFilter);
+  }
+  if (kind !== "dynamodb" || dynamodbIndexName.value === "__table__") return filter;
   const parsed = filter ? JSON.parse(filter) : {};
   return JSON.stringify({ ...parsed, $index: dynamodbIndexName.value });
 }
@@ -1029,7 +1210,7 @@ function resizeDocumentQueryInputs() {
 
 function formatFilterInput() {
   try {
-    filterInput.value = formatDocumentQueryInput(filterInput.value, documentStoreProvider.value.kind);
+    displayedDocumentFilter.value = formatDocumentQueryInput(displayedDocumentFilter.value, documentStoreProvider.value.kind);
     error.value = "";
     void nextTick(resizeDocumentQueryInputs);
   } catch (e: unknown) {
@@ -1047,7 +1228,7 @@ function formatSortInput() {
   }
 }
 
-watch([filterInput, sortInput], () => {
+watch([displayedDocumentFilter, sortInput], () => {
   void nextTick(resizeDocumentQueryInputs);
 });
 
@@ -1076,6 +1257,7 @@ const documentQueryCompletionActiveDescendant = computed(() => (documentQueryCom
 // Guards the field lookup: a keystroke that lands while a previous refresh is
 // still awaiting fields must win, and a dismiss must cancel both.
 let documentQueryCompletionRequestId = 0;
+let documentQueryCompletionSelectionVersion = 0;
 
 function documentQueryCompletionKind(target: DocumentQueryCompletionTarget): MongoDocumentQueryKind {
   return target === "filter" ? "filter" : "sortKeys";
@@ -1086,7 +1268,7 @@ function documentQueryCompletionInputEl(target: DocumentQueryCompletionTarget): 
 }
 
 function documentQueryCompletionText(target: DocumentQueryCompletionTarget): string {
-  return target === "filter" ? filterInput.value : sortInput.value;
+  return target === "filter" ? displayedDocumentFilter.value : sortInput.value;
 }
 
 // Walking every loaded document is too much to redo on each keystroke — under
@@ -1139,18 +1321,27 @@ async function refreshDocumentQueryCompletions(target: DocumentQueryCompletionTa
   }
 
   const requestId = ++documentQueryCompletionRequestId;
+  const selectionVersion = documentQueryCompletionSelectionVersion;
+  let displayedLocalItems = false;
+  const publishItems = (fields: MongoCompletionField[]) => {
+    const selectedLabel = displayedLocalItems && selectionVersion !== documentQueryCompletionSelectionVersion ? documentQueryCompletionItems.value[documentQueryCompletionIndex.value]?.label : undefined;
+    const items = buildMongoCompletionItemsFromContext(context, { fields }).slice(0, DOCUMENT_QUERY_COMPLETION_MENU_LIMIT);
+    if (items.length === 0) return false;
+    documentQueryCompletionTarget.value = target;
+    documentQueryCompletionItems.value = items;
+    documentQueryCompletionIndex.value = Math.max(
+      0,
+      items.findIndex((item) => item.label === selectedLabel),
+    );
+    updateDocumentQueryCompletionPosition(target);
+    return true;
+  };
+  // A partially typed field can use the loaded page immediately. Sampling may
+  // take seconds on a remote collection and only needs to enrich these items.
+  if (context.prefix && mongoCompletionNeedsFields(context.mode)) displayedLocalItems = publishItems(documentQueryCompletionLocalFields.value);
   const fields = mongoCompletionNeedsFields(context.mode) ? await documentQueryCompletionFields() : [];
   if (requestId !== documentQueryCompletionRequestId) return;
-
-  const items = buildMongoCompletionItemsFromContext(context, { fields }).slice(0, DOCUMENT_QUERY_COMPLETION_MENU_LIMIT);
-  if (items.length === 0) {
-    dismissDocumentQueryCompletions();
-    return;
-  }
-  documentQueryCompletionTarget.value = target;
-  documentQueryCompletionItems.value = items;
-  documentQueryCompletionIndex.value = 0;
-  updateDocumentQueryCompletionPosition(target);
+  if (!publishItems(fields)) dismissDocumentQueryCompletions();
 }
 
 /**
@@ -1188,6 +1379,7 @@ watch(documentQueryCompletionOpen, (open) => {
 
 function selectDocumentQueryCompletion(index: number) {
   if (index < 0 || index >= documentQueryCompletionItems.value.length) return;
+  documentQueryCompletionSelectionVersion++;
   documentQueryCompletionIndex.value = index;
   void nextTick(() => {
     const listbox = document.getElementById(documentQueryCompletionListboxId);
@@ -1232,7 +1424,7 @@ function acceptDocumentQueryCompletion(index = documentQueryCompletionIndex.valu
 
   const { target, text, from, to, insertion } = completion;
   const next = `${text.slice(0, from)}${insertion.text}${text.slice(to)}`;
-  if (target === "filter") filterInput.value = next;
+  if (target === "filter") displayedDocumentFilter.value = next;
   else sortInput.value = next;
   dismissDocumentQueryCompletions();
 
@@ -1283,7 +1475,7 @@ function openDocumentQueryDocument(event: InputEvent, target: DocumentQueryCompl
   if ([...text].length !== 1 || !/^[$_"'\p{L}\p{N}]$/u.test(text) || prefix.from !== 0 || prefix.prefix !== text) return false;
   if (documentQueryCompletionInputEl(target)?.selectionStart !== text.length) return false;
 
-  if (target === "filter") filterInput.value = `{${text}}`;
+  if (target === "filter") displayedDocumentFilter.value = `{${text}}`;
   else sortInput.value = `{${text}}`;
 
   // Rewriting the model moves the caret to the end, past the `}` we just added,
@@ -1331,6 +1523,10 @@ function onDocumentQueryKeydown(event: KeyboardEvent, target: DocumentQueryCompl
   if (event.isComposing) return;
 
   if (documentQueryCompletionEnabled.value) {
+    if (handleMongoQueryInputBrackets(event, settingsStore.editorSettings.autoCloseBrackets)) {
+      void nextTick(() => refreshDocumentQueryCompletions(target));
+      return;
+    }
     if ((event.ctrlKey || event.metaKey) && event.code === "Space") {
       event.preventDefault();
       void refreshDocumentQueryCompletions(target, { force: true });
@@ -1392,6 +1588,10 @@ const documentQueryPreview = computed(() => {
 });
 
 async function applyDocumentStructuredFilters() {
+  if (!documentFilterRules.value.length) {
+    documentFilterBuilderError.value = t("grid.filterBuilderCompleteRuleFirst");
+    return;
+  }
   if (documentStoreProvider.value.kind === "elasticsearch") {
     appliedDocumentFilter.value = elasticsearchStructuredFilter(buildElasticsearchQueryFromRules(documentFilterRules.value));
     documentFilterBuilderOpen.value = false;
@@ -1405,7 +1605,7 @@ async function applyDocumentStructuredFilters() {
         rule,
         condition: buildDocumentFilterCondition(rule, {
           kind: documentStoreProvider.value.kind,
-          sampleValue: documentFilterFieldByPath.value.get(rule.fieldName)?.sampleValue,
+          sampleValue: mongoFilterDateSamplesByPath.value.get(rule.fieldName) ?? documentFilterFieldByPath.value.get(rule.fieldName)?.sampleValue,
         }),
       }))
       .filter((item): item is { rule: DocumentFilterRule; condition: Record<string, unknown> } => !!item.condition);
@@ -1415,6 +1615,10 @@ async function applyDocumentStructuredFilters() {
   }
   documentFilterBuilderError.value = "";
   error.value = "";
+  if (!items.length) {
+    documentFilterBuilderError.value = t("grid.filterBuilderCompleteRuleFirst");
+    return;
+  }
   const structured = combineDocumentFilterConditions(
     items.map((item) => item.condition),
     items.map((item) => item.rule),
@@ -1440,6 +1644,7 @@ async function loadDocumentStoreSchemaFields() {
 
 function clearDocumentFilters(clearLocalFilter?: (columnIndex?: number) => void) {
   appliedDocumentFilter.value = null;
+  displayedDocumentFilter.value = "";
   resetDocumentFilterBuilder();
   clearLocalFilter?.();
   applyFilter();
@@ -1552,7 +1757,7 @@ async function gridSave(changes: DocumentGridChanges) {
     }
 
     await api.documentSaveMeilisearchBatch(props.connectionId, props.collection, updates, deleteIds, inserts);
-    await reloadDocumentsAfterMutationOrRefresh();
+    await reloadDocumentsAfterGridSave();
     return;
   }
 
@@ -1592,7 +1797,8 @@ async function gridSave(changes: DocumentGridChanges) {
     const routing = isEs ? documentRoutingFromDocument(document) : undefined;
     const documentType = isEs ? documentTypeFromDocument(document) : undefined;
     const documentId = document?._id ?? id;
-    await api.documentDeleteDocument(props.connectionId, props.database, props.collection, isPathIdentityStore ? serializeDocumentStoreId(documentId, kind) : serializeMongoDocumentId(documentId), routing, documentType);
+    const deleteId = isPathIdentityStore ? serializeDocumentStoreId(documentId, kind) : serializeMongoDeleteId(documentId, mongoCopyDocumentsAvailable.value ? copyDocuments.value[rowIdx]?._id : undefined);
+    await api.documentDeleteDocument(props.connectionId, props.database, props.collection, deleteId, routing, documentType);
   }
 
   for (const [newRowIndex, newRow] of changes.newRows.entries()) {
@@ -1624,7 +1830,7 @@ async function gridSave(changes: DocumentGridChanges) {
     page.value = 0;
     resetDynamoDbPagination();
   }
-  await reloadDocumentsAfterMutationOrRefresh();
+  await reloadDocumentsAfterGridSave();
 }
 
 function buildPathIdentityInsertDocument(row: MongoInputValue[], columns: string[], kind: Exclude<DocumentStoreKind, "mongodb">): JsonRecord {
@@ -1752,7 +1958,10 @@ async function previewDocumentChanges(changes: DocumentGridChanges): Promise<str
       const routing = documentRoutingFromGridRow(row, columns);
       stmts.push(`DELETE /${coll}/_doc/${elasticsearchPathIdPreview(String(id))}${elasticsearchRoutingPreview(routing)}`);
     } else {
-      stmts.push(`db.${coll}.deleteOne({_id: ${formatMongoShellLiteral(documents.value[rowIdx]?._id ?? id)}})`);
+      const documentId = documents.value[rowIdx]?._id ?? id;
+      const deleteId = serializeMongoDeleteId(documentId, mongoCopyDocumentsAvailable.value ? copyDocuments.value[rowIdx]?._id : undefined);
+      const condition = formatMongoDeleteIdCondition(documentId, deleteId);
+      stmts.push(`db.${coll}.deleteOne({_id: ${condition}})`);
     }
   }
 
@@ -1917,6 +2126,7 @@ async function load(options: { page?: number; append?: boolean; offset?: number;
   const executionId = uuid();
   loading.value = true;
   documentLoadExecutionId.value = executionId;
+  activeDocumentChunkExecutionId = "";
   documentLoadCancelling.value = false;
   startDocumentLoadingTimer();
   error.value = "";
@@ -1952,24 +2162,55 @@ async function load(options: { page?: number; append?: boolean; offset?: number;
     const skip = storeKind === "dynamodb" || storeKind === "elasticsearch" ? 0 : (options.offset ?? requestPage * pageSize.value);
     const requestedLimit = options.limit ?? pageSize.value;
     const requestLimit = storeKind === "elasticsearch" ? Math.min(requestedLimit, ELASTICSEARCH_DEFAULT_MAX_RESULT_WINDOW) : requestedLimit;
-    const result = await api.documentFindDocuments(connectionId, database, collection, skip, requestLimit, filter, undefined, sort, undefined, executionId, cursor, storeKind === "elasticsearch");
-    if (documentLoadExecutionId.value !== executionId) return;
-    if (connectionId !== props.connectionId || database !== props.database || collection !== props.collection || storeKind !== documentStoreProvider.value.kind) return;
-    const nextDocuments =
-      (storeKind === "elasticsearch" || storeKind === "solr") && result.raw_documents?.length === result.documents.length
-        ? result.raw_documents.map((raw, index) => {
-            try {
-              return asRecord(parseJsonPreservingLargeNumbers(raw));
-            } catch {
-              return asRecord(result.documents[index]);
-            }
-          })
-        : result.documents.map(asRecord);
-    const hasTypePreservingCopyDocuments = result.extended_documents?.length === nextDocuments.length;
-    const nextCopyDocuments = hasTypePreservingCopyDocuments ? result.extended_documents!.map(asRecord) : nextDocuments;
-    // Commit page + rows together so stale rows never briefly show last-page indexes.
-    if (options.page !== undefined) page.value = options.page;
-    commitLoadedDocuments(nextDocuments, nextCopyDocuments, hasTypePreservingCopyDocuments, options.append === true, storeKind);
+    const chunkedFetch = storeKind === "mongodb" && requestLimit > DOCUMENT_FETCH_CHUNK_SIZE;
+    let result: Awaited<ReturnType<typeof api.documentFindDocuments>>;
+    let loadedRowCount = 0;
+    if (chunkedFetch) {
+      // The provider only reports the total for the unfiltered collection here, so
+      // every chunk carries the same conditions and only the offset moves.
+      let firstChunk: Awaited<ReturnType<typeof api.documentFindDocuments>> | undefined;
+      while (loadedRowCount < requestLimit) {
+        // Every chunk is its own backend execution (the request id is what
+        // cancel targets), while `documentLoadExecutionId` stays the identity of
+        // the whole page load so late chunks cannot commit after a newer load.
+        const chunkExecutionId = loadedRowCount === 0 ? executionId : uuid();
+        activeDocumentChunkExecutionId = chunkExecutionId;
+        const chunkLimit = Math.min(DOCUMENT_FETCH_CHUNK_SIZE, requestLimit - loadedRowCount);
+        const chunk = await api.documentFindDocuments(connectionId, database, collection, skip + loadedRowCount, chunkLimit, filter, undefined, sort, undefined, chunkExecutionId, undefined, false);
+        if (documentLoadExecutionId.value !== executionId) return;
+        if (connectionId !== props.connectionId || database !== props.database || collection !== props.collection || storeKind !== documentStoreProvider.value.kind) return;
+        firstChunk ??= chunk;
+        const chunkDocuments = chunk.documents.map(asRecord);
+        const chunkHasTypePreservingCopyDocuments = chunk.extended_documents?.length === chunkDocuments.length;
+        // Commit each chunk as it arrives: the first one already gives the filter
+        // builder its fields, and a later failure keeps the rows already loaded.
+        if (options.page !== undefined) page.value = options.page;
+        commitLoadedDocuments(chunkDocuments, chunkHasTypePreservingCopyDocuments ? chunk.extended_documents!.map(asRecord) : chunkDocuments, chunkHasTypePreservingCopyDocuments, options.append === true || loadedRowCount > 0, storeKind);
+        loadedRowCount += chunkDocuments.length;
+        if (chunkDocuments.length < chunkLimit) break;
+      }
+      result = firstChunk!;
+    } else {
+      result = await api.documentFindDocuments(connectionId, database, collection, skip, requestLimit, filter, undefined, sort, undefined, executionId, cursor, storeKind === "elasticsearch");
+      if (documentLoadExecutionId.value !== executionId) return;
+      if (connectionId !== props.connectionId || database !== props.database || collection !== props.collection || storeKind !== documentStoreProvider.value.kind) return;
+      const nextDocuments =
+        (storeKind === "elasticsearch" || storeKind === "solr") && result.raw_documents?.length === result.documents.length
+          ? result.raw_documents.map((raw, index) => {
+              try {
+                return asRecord(parseJsonPreservingLargeNumbers(raw));
+              } catch {
+                return asRecord(result.documents[index]);
+              }
+            })
+          : result.documents.map(asRecord);
+      const hasTypePreservingCopyDocuments = result.extended_documents?.length === nextDocuments.length;
+      const nextCopyDocuments = hasTypePreservingCopyDocuments ? result.extended_documents!.map(asRecord) : nextDocuments;
+      // Commit page + rows together so stale rows never briefly show last-page indexes.
+      if (options.page !== undefined) page.value = options.page;
+      commitLoadedDocuments(nextDocuments, nextCopyDocuments, hasTypePreservingCopyDocuments, options.append === true, storeKind);
+      loadedRowCount = nextDocuments.length;
+    }
     // Mark which conditions these rows belong to, so the unmount capture can
     // tell a still-valid page from one the user has since edited away.
     loadedDocumentDataSignature = documentDataSignature();
@@ -1991,7 +2232,7 @@ async function load(options: { page?: number; append?: boolean; offset?: number;
       applyElasticsearchSearchTotal(result.total, result.total_is_exact !== false, filter);
     } else if (storeKind === "dynamodb") {
       cancelElasticsearchCount();
-      const lowerBound = requestPage * pageSize.value + nextDocuments.length + (result.next_cursor ? 1 : 0);
+      const lowerBound = requestPage * pageSize.value + loadedRowCount + (result.next_cursor ? 1 : 0);
       const exactTotal = dynamodbExactTotal.value ?? (!result.next_cursor ? lowerBound : undefined);
       total.value = exactTotal ?? lowerBound;
       totalIsExact.value = exactTotal !== undefined;
@@ -2001,7 +2242,7 @@ async function load(options: { page?: number; append?: boolean; offset?: number;
       const totals = resolveDocumentQueryTotals(result.total, result.total_is_exact !== false, {
         page: requestPage,
         pageSize: pageSize.value,
-        rowCount: nextDocuments.length,
+        rowCount: loadedRowCount,
       });
       total.value = totals.total;
       totalIsExact.value = totals.totalIsExact;
@@ -2014,6 +2255,7 @@ async function load(options: { page?: number; append?: boolean; offset?: number;
     if (documentLoadExecutionId.value === executionId) {
       loading.value = false;
       documentLoadExecutionId.value = "";
+      activeDocumentChunkExecutionId = "";
       documentLoadCancelling.value = false;
       stopDocumentLoadingTimer();
     }
@@ -2058,6 +2300,13 @@ async function refreshDocuments() {
   await reloadDocumentsAfterMutationOrRefresh();
 }
 
+async function reloadDocumentsAfterGridSave() {
+  // Reload like the grid's own Refresh so the viewport and selection survive
+  // instead of the new page being treated as a fresh result (#12649).
+  dataGridRef.value?.prepareFullReload?.();
+  await reloadDocumentsAfterMutationOrRefresh();
+}
+
 async function reloadDocumentsAfterMutationOrRefresh() {
   if (!settingsStore.editorSettings.infiniteScroll) {
     await load();
@@ -2069,15 +2318,19 @@ async function reloadDocumentsAfterMutationOrRefresh() {
 }
 
 async function cancelDocumentLoad() {
+  // A chunked page registers each chunk under its own id, so cancel the chunk
+  // that is actually in flight rather than the page-load identity.
+  const requestId = activeDocumentChunkExecutionId || documentLoadExecutionId.value;
   const executionId = documentLoadExecutionId.value;
-  if (!executionId || documentLoadCancelling.value) return;
+  if (!requestId || documentLoadCancelling.value) return;
   documentLoadCancelling.value = true;
   try {
-    await api.cancelQuery(executionId);
+    await api.cancelQuery(requestId);
   } finally {
     if (documentLoadExecutionId.value === executionId) {
       loading.value = false;
       documentLoadExecutionId.value = "";
+      activeDocumentChunkExecutionId = "";
       documentLoadCancelling.value = false;
       stopDocumentLoadingTimer();
     }
@@ -2088,7 +2341,31 @@ function applyFilter() {
   page.value = 0;
   if (documentStoreProvider.value.kind === "elasticsearch") resetElasticsearchTotals();
   if (documentStoreProvider.value.kind === "dynamodb") resetDynamoDbPagination();
-  void load();
+  const pendingLoad = load();
+  const generation = documentRequestGeneration;
+  void pendingLoad.then(() => {
+    const applied = loadedDocumentQueryTotalCountRequest;
+    if (applied?.generation !== generation || applied.storeKind !== "mongodb" || !applied.filter) return;
+    mongoFilterHistory.value = rememberDataGridConditionHistory("mongoFilter", { connectionId: applied.connectionId, database: applied.database, tableName: applied.collection }, applied.filter);
+  });
+}
+
+function onMongoFilterHistoryOpen() {
+  mongoFilterHistory.value = loadDataGridConditionHistory("mongoFilter", { connectionId: props.connectionId, database: props.database, tableName: props.collection });
+}
+
+function applyMongoFilterHistory(filter: string) {
+  dismissDocumentQueryCompletions();
+  resetDocumentFilterBuilder();
+  displayedDocumentFilter.value = filter;
+  filterEnabled.value = true;
+  applyFilter();
+}
+
+function applyElasticsearchTextSearch(text = elasticsearchTextInput.value) {
+  elasticsearchTextSearch.value = text.trim();
+  elasticsearchTextInput.value = elasticsearchTextSearch.value;
+  applyFilter();
 }
 
 async function paginate(offset: number, limit: number) {
@@ -2135,7 +2412,8 @@ async function paginate(offset: number, limit: number) {
   }
 }
 
-function onSort(column: string, _columnIndex: number, direction: "asc" | "desc" | null) {
+function onSort(column: string, _columnIndex: number, direction: "asc" | "desc" | null, _whereInput?: string, mode = "database") {
+  if (mode === "local") return;
   if (documentStoreProvider.value.kind === "dynamodb" && direction && dynamodbSelectedKey.value?.sortKey?.name !== column) {
     error.value = t("dynamodb.sortKeyOnly", { key: dynamodbSelectedKey.value?.sortKey?.name || t("dynamodb.none") });
     return;
@@ -2533,7 +2811,9 @@ async function applyDeleteDoc(idx: number) {
   if (id === undefined || id === null || id === "") return;
   error.value = "";
   try {
-    await api.documentDeleteDocument(props.connectionId, props.database, props.collection, serializeDocumentStoreId(id, documentStoreProvider.value.kind), documentRoutingFromDocument(doc), documentStoreProvider.value.kind === "elasticsearch" ? documentTypeFromDocument(doc) : undefined);
+    const kind = documentStoreProvider.value.kind;
+    const deleteId = kind === "mongodb" ? serializeMongoDeleteId(id, mongoCopyDocumentsAvailable.value ? copyDocuments.value[idx]?._id : undefined) : serializeDocumentStoreId(id, kind);
+    await api.documentDeleteDocument(props.connectionId, props.database, props.collection, deleteId, documentRoutingFromDocument(doc), kind === "elasticsearch" ? documentTypeFromDocument(doc) : undefined);
     if (selectedIdx.value === idx) {
       selectedIdx.value = null;
       editJson.value = "";
@@ -2667,7 +2947,7 @@ onMounted(async () => {
   try {
     // A restored tab issues no query, so a blocking health probe here would be
     // the only round trip left on the switch.
-    await connectionStore.ensureConnected(props.connectionId, { ...(restoredDocumentData ? { verifyHealth: false } : {}), skipIfClosedByUser: true });
+    await connectionStore.ensureConnected(props.connectionId, { ...(restoredDocumentData ? { verifyHealth: false, passive: true } : {}), skipIfClosedByUser: true });
   } catch (e) {
     console.warn("[DBX] ensureConnected failed for", props.connectionId, e);
   }
@@ -2941,6 +3221,7 @@ defineExpose({ focusSearch });
           </div>
           <DataGridEmptyColumnsControl :count="dataGridRef?.allEmptyColumnCount" :column-count="dataGridRef?.displayableColumnCount" />
           <DataGridFreezeFirstColumnControl />
+          <DataGridZeroWidthCharsControl />
           <DataGridCopyFormatControl
             :current-label="dataGridRef?.defaultCopyPreferenceLabel ?? '-'"
             :current-value="dataGridRef?.defaultCopyPreference ?? ''"
@@ -2952,7 +3233,21 @@ defineExpose({ focusSearch });
       </Popover>
     </div>
 
+    <form v-if="documentStoreProvider.kind === 'elasticsearch'" class="flex shrink-0 items-center gap-1.5 border-b px-3 py-1.5" @submit.prevent="applyElasticsearchTextSearch()">
+      <Input v-model="elasticsearchTextInput" :placeholder="t('grid.elasticsearchTextSearch')" :aria-label="t('grid.elasticsearchTextSearch')" class="h-7 min-w-0 max-w-md text-xs" />
+      <Button type="submit" variant="outline" size="icon-sm" class="h-7 w-7 shrink-0" :disabled="loading" :aria-label="t('grid.applyElasticsearchTextSearch')">
+        <Search class="h-3.5 w-3.5" />
+      </Button>
+      <Button v-if="elasticsearchTextInput || elasticsearchTextSearch" type="button" variant="ghost" size="icon-sm" class="h-7 w-7 shrink-0" :disabled="loading" :aria-label="t('grid.clearElasticsearchTextSearch')" @click="applyElasticsearchTextSearch('')">
+        <X class="h-3.5 w-3.5" />
+      </Button>
+    </form>
+
     <!-- Table view -->
+    <!-- A load that fails before any page lands leaves an empty grid; the error
+         used to be visible only in the document pane below, so the table view
+         looked like an empty collection instead of a failed request (#16206). -->
+    <ErrorBanner v-if="viewMode === 'table' && error" class="shrink-0" :message="error" />
     <QueryLoadingState
       v-if="viewMode === 'table' && loading && gridResult.columns.length === 0"
       class="flex-1 min-h-0"
@@ -2983,7 +3278,13 @@ defineExpose({ focusSearch });
       :mongo-update-target="mongoUpdateTarget"
       :editable="documentStoreEditable"
       :custom-save-handler="customSaveHandler"
+      :sort-column="documentStoreProvider.kind === 'mongodb' ? documentPrimarySort?.columnName : undefined"
+      :sort-column-index="documentStoreProvider.kind === 'mongodb' && documentPrimarySort ? gridResult.columns.indexOf(documentPrimarySort.columnName) : undefined"
+      :sort-direction="documentStoreProvider.kind === 'mongodb' ? documentPrimarySort?.direction : undefined"
       :loading="loading"
+      show-cancel
+      :cancelling="documentLoadCancelling"
+      :cancel-disabled="!documentLoadExecutionId || documentLoadCancelling"
       :sql="documentStoreLabels.queryPreview"
       :page-offset="page * pageSize"
       :page-limit="pageSize"
@@ -2994,6 +3295,8 @@ defineExpose({ focusSearch });
       :load-all-rows-enabled="false"
       :count-total-rows="countExactDocumentTotal"
       :full-export-result="documentStoreProvider.kind === 'mongodb' || documentStoreProvider.kind === 'dynamodb' || documentStoreProvider.kind === 'elasticsearch' ? exportAllDocumentStoreDocuments : undefined"
+      :capture-full-export-result="documentStoreProvider.kind === 'mongodb' || documentStoreProvider.kind === 'dynamodb' || documentStoreProvider.kind === 'elasticsearch' ? captureDocumentStoreExport : undefined"
+      @cancel="cancelDocumentLoad"
       @sort="onSort"
       @reload="refreshDocuments"
       @paginate="(offset: number, limit: number) => paginate(offset, limit)"
@@ -3006,6 +3309,7 @@ defineExpose({ focusSearch });
               <PopoverTrigger as-child>
                 <button
                   type="button"
+                  :aria-label="t('grid.filter')"
                   class="relative flex h-5 w-5 shrink-0 items-center justify-center rounded border text-[11px] font-medium transition-colors"
                   :class="hasLocalColumnFilters || appliedDocumentFilter ? 'border-primary/40 bg-primary/10 text-primary hover:bg-primary/15' : 'border-border/70 text-muted-foreground hover:bg-accent hover:text-foreground'"
                   @click="ensureDocumentFilterRule"
@@ -3240,10 +3544,14 @@ defineExpose({ focusSearch });
                 </div>
               </PopoverContent>
             </Popover>
-            <span class="text-blue-600 dark:text-blue-400 text-xs font-medium select-none shrink-0">{{ documentStoreLabels.filterInputLabel }}</span>
+            <label class="flex shrink-0 items-center gap-1 text-xs font-medium select-none" :class="filterEnabled ? 'text-blue-600 dark:text-blue-400' : 'text-muted-foreground'">
+              <input v-model="filterEnabled" type="checkbox" class="h-3.5 w-3.5 accent-primary" :aria-label="t('grid.applyFilter')" :disabled="loading" @change="applyFilter" />
+              {{ documentStoreLabels.filterInputLabel }}
+            </label>
             <textarea
               ref="filterInputRef"
-              v-model="filterInput"
+              v-model="displayedDocumentFilter"
+              :aria-label="documentStoreLabels.filterInputLabel"
               autocapitalize="off"
               autocorrect="off"
               spellcheck="false"
@@ -3269,15 +3577,16 @@ defineExpose({ focusSearch });
               @select="selectDocumentQueryCompletion"
               @accept="acceptDocumentQueryCompletion"
             />
-            <button v-if="filterInput.trim()" type="button" class="flex h-5 shrink-0 items-center text-muted-foreground hover:text-foreground" title="Format JSON" aria-label="Format JSON" @click="formatFilterInput">
+            <MongoFilterHistoryMenu v-if="documentStoreProvider.kind === 'mongodb'" :filters="mongoFilterHistory" @open="onMongoFilterHistoryOpen" @select="applyMongoFilterHistory" />
+            <button v-if="displayedDocumentFilter.trim()" type="button" class="flex h-5 shrink-0 items-center text-muted-foreground hover:text-foreground" title="Format JSON" aria-label="Format JSON" @click="formatFilterInput">
               <Braces class="w-3 h-3" />
             </button>
             <button
-              v-if="filterInput.trim()"
+              v-if="displayedDocumentFilter.trim()"
               type="button"
               class="flex h-5 shrink-0 items-center text-muted-foreground hover:text-foreground"
               @click="
-                filterInput = '';
+                displayedDocumentFilter = '';
                 applyFilter();
               "
             >
@@ -3294,10 +3603,42 @@ defineExpose({ focusSearch });
             <span class="h-5 w-px bg-border group-hover:bg-primary/60" />
           </button>
           <div class="flex flex-1 items-center gap-1 px-2 py-0.5 min-w-0">
+            <Popover v-if="documentStoreProvider.kind === 'mongodb' && documentSortView === 'quick'" v-model:open="documentSortBuilderOpen">
+              <PopoverTrigger as-child>
+                <button type="button" class="flex h-5 w-5 shrink-0 items-center justify-center rounded border text-muted-foreground hover:bg-accent" :aria-label="t('grid.sort')" @click="!documentSortRules.length && documentSortBuilder.addRule()">
+                  <ArrowUpDown class="h-3 w-3" />
+                </button>
+              </PopoverTrigger>
+              <PopoverContent class="w-[min(90vw,640px)] p-3" align="start">
+                <DataGridSortBuilder
+                  :rules="documentSortRules"
+                  :columns="documentFilterFieldOptions"
+                  @add="documentSortBuilder.addRule"
+                  @remove="documentSortBuilder.removeRule"
+                  @move="documentSortBuilder.moveRule"
+                  @update-rule="documentSortBuilder.updateRule"
+                  @apply="applyDocumentSortRules"
+                  @apply-only="applyOnlyDocumentSortRule"
+                  @reset="documentSortBuilder.reset"
+                  @clear="clearDocumentSortRules"
+                />
+              </PopoverContent>
+            </Popover>
+            <button
+              v-else-if="documentStoreProvider.kind === 'mongodb'"
+              type="button"
+              class="flex h-5 w-5 shrink-0 items-center justify-center rounded border text-muted-foreground hover:bg-accent"
+              :aria-label="t('grid.sort')"
+              :aria-expanded="documentSortBuilderOpen"
+              @click="documentSortBuilder.setOpen(!documentSortBuilderOpen)"
+            >
+              <ArrowUpDown class="h-3 w-3" />
+            </button>
             <span class="text-orange-600 dark:text-orange-400 text-xs font-medium select-none shrink-0">{{ documentStoreLabels.sortInputLabel }}</span>
             <textarea
               ref="sortInputRef"
               v-model="sortInput"
+              :aria-label="documentStoreLabels.sortInputLabel"
               autocapitalize="off"
               autocorrect="off"
               spellcheck="false"
@@ -3339,6 +3680,27 @@ defineExpose({ focusSearch });
             </button>
           </div>
         </div>
+      </template>
+      <template #query-workbenches>
+        <component
+          :is="documentSortView === 'text' ? DataGridTextSortWorkbench : DataGridSortWorkbench"
+          v-if="documentStoreProvider.kind === 'mongodb' && documentSortView !== 'quick' && documentSortBuilderOpen"
+          :height="settingsStore.editorSettings.dataGridTextFilterPanelHeight"
+          :sql-preview="documentSortPreview"
+          preview-label="sort"
+          :rules="documentSortRules"
+          :columns="documentFilterFieldOptions"
+          @update:height="(height: number) => settingsStore.updateEditorSettings({ dataGridTextFilterPanelHeight: height })"
+          @add-rule="documentSortBuilder.addRule"
+          @remove-rule="documentSortBuilder.removeRule"
+          @move-rule="documentSortBuilder.moveRule"
+          @update-rule="documentSortBuilder.updateRule"
+          @apply-only="applyOnlyDocumentSortRule"
+          @apply="applyDocumentSortRules"
+          @reset="documentSortBuilder.reset"
+          @clear="clearDocumentSortRules"
+          @copy-sql="copyToClipboard(documentSortPreview)"
+        />
       </template>
     </DataGrid>
 
@@ -3407,7 +3769,7 @@ defineExpose({ focusSearch });
             </div>
 
             <div v-else data-document-json-viewer class="flex-1 min-h-0 select-text bg-muted/10 outline-none" @dblclick="handleDocumentViewerDoubleClick">
-              <RedisJsonEditor ref="documentJsonEditorRef" :model-value="editJson" read-only :line-numbers="false" presentation="viewer" class="h-full" />
+              <RedisJsonEditor ref="documentJsonEditorRef" :model-value="documentViewerText" read-only :line-numbers="false" presentation="viewer" class="h-full" />
             </div>
           </template>
           <div v-else class="h-full flex items-center justify-center text-muted-foreground text-sm">

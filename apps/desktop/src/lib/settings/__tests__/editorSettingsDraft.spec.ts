@@ -34,6 +34,7 @@ function makeSettings(overrides: Partial<EditorSettings> = {}): EditorSettings {
     confirmUnsavedSqlClose: true,
     savedSqlOpenTargetMode: "saved",
     ddlOpenMode: "dialog",
+    ddlDisplayMode: "formatted",
     objectBrowserViewMode: "list",
     sqlVariableSubstitutionEnabled: true,
     sqlVariableSyntaxOverrides: {},
@@ -43,9 +44,39 @@ function makeSettings(overrides: Partial<EditorSettings> = {}): EditorSettings {
 }
 
 describe("EDITOR_SETTINGS_DRAFT_KEYS", () => {
-  it("keeps connection and query timeout ownership outside editor settings", () => {
-    expect(EDITOR_SETTINGS_DRAFT_KEYS).not.toContain("globalConnectTimeoutSecs");
-    expect(EDITOR_SETTINGS_DRAFT_KEYS).not.toContain("globalQueryTimeoutSecs");
+  it("tracks the result-tab click setting in the draft without changing saved settings", () => {
+    const settings = makeSettings({ pinResultTabOnClick: true });
+    const draft = editorSettingsDraftFromSettings(settings);
+    const base = editorSettingsDraftFromSettings(settings);
+    draft.pinResultTabOnClick = false;
+    expect(settings.pinResultTabOnClick).toBe(true);
+    expect(editorSettingsDraftChanged(draft, base)).toBe(true);
+    expect(editorSettingsPatchFromDraft(draft, base)).toMatchObject({ pinResultTabOnClick: false });
+  });
+
+  it("captures and saves the column comment placement preference", () => {
+    const base = editorSettingsDraftFromSettings(makeSettings({ dataGridColumnCommentsInInfoArea: false, dataGridTransposeMetadataInInfoColumn: false }));
+    const draft = editorSettingsDraftFromSettings(makeSettings({ dataGridColumnCommentsInInfoArea: true, dataGridTransposeMetadataInInfoColumn: true }));
+    expect(draft.dataGridColumnCommentsInInfoArea).toBe(true);
+    expect(editorSettingsPatchFromDraft(draft, base)).toEqual({ dataGridColumnCommentsInInfoArea: true, dataGridTransposeMetadataInInfoColumn: true });
+  });
+  it("exposes the global connect/query timeouts in the settings draft (#13233)", () => {
+    // 设置页现在直接展示并允许调整全局超时（issue #13233），草稿键必须包含这两个字段，
+    // 且落盘口径与连接编辑对话框一致：连接超时 1~300 秒，查询超时 0~3600 秒（0=不限）。
+    expect(EDITOR_SETTINGS_DRAFT_KEYS).toContain("globalConnectTimeoutSecs");
+    expect(EDITOR_SETTINGS_DRAFT_KEYS).toContain("globalQueryTimeoutSecs");
+    const settings = makeSettings({ globalConnectTimeoutSecs: 10, globalQueryTimeoutSecs: 60 } as Partial<EditorSettings>);
+    const draft = editorSettingsDraftFromSettings(settings);
+    draft.globalConnectTimeoutSecs = 9999;
+    draft.globalQueryTimeoutSecs = 0;
+    expect(editorSettingsPatchFromDraft(draft, editorSettingsDraftFromSettings(settings))).toEqual({ globalConnectTimeoutSecs: 300, globalQueryTimeoutSecs: 0 });
+  });
+
+  it("tracks enabling and disabling database activation auto-expansion in the draft", () => {
+    const base = editorSettingsDraftFromSettings(makeSettings({ sidebarAutoExpandOnDatabaseActivation: false }));
+    const draft = editorSettingsDraftFromSettings(makeSettings({ sidebarAutoExpandOnDatabaseActivation: true }));
+    expect(editorSettingsPatchFromDraft(draft, base)).toEqual({ sidebarAutoExpandOnDatabaseActivation: true });
+    expect(editorSettingsPatchFromDraft(base, draft)).toEqual({ sidebarAutoExpandOnDatabaseActivation: false });
   });
 
   it("includes showLineNumbers", () => {
@@ -56,10 +87,26 @@ describe("EDITOR_SETTINGS_DRAFT_KEYS", () => {
     expect(EDITOR_SETTINGS_DRAFT_KEYS).toContain("ddlOpenMode");
   });
 
+  it("includes the default DDL display mode (#16751)", () => {
+    expect(EDITOR_SETTINGS_DRAFT_KEYS).toContain("ddlDisplayMode");
+  });
+
   it("includes caretBrowsingEnabled (#11827)", () => {
     expect(EDITOR_SETTINGS_DRAFT_KEYS).toContain("caretBrowsingEnabled");
     const draft = editorSettingsDraftFromSettings(makeSettings({ caretBrowsingEnabled: true } as Partial<EditorSettings>));
     expect(draft.caretBrowsingEnabled).toBe(true);
+  });
+
+  it("includes queryResultExportFileNameSource (#12092)", () => {
+    expect(EDITOR_SETTINGS_DRAFT_KEYS).toContain("queryResultExportFileNameSource");
+    const draft = editorSettingsDraftFromSettings(makeSettings({ queryResultExportFileNameSource: "tab-title" } as Partial<EditorSettings>));
+    expect(draft.queryResultExportFileNameSource).toBe("tab-title");
+  });
+
+  it("includes colorizeConnectionTabsScope (#12955)", () => {
+    expect(EDITOR_SETTINGS_DRAFT_KEYS).toContain("colorizeConnectionTabsScope");
+    const draft = editorSettingsDraftFromSettings(makeSettings({ colorizeConnectionTabsScope: "active" } as Partial<EditorSettings>));
+    expect(draft.colorizeConnectionTabsScope).toBe("active");
   });
 
   it("includes continueOnErrorOnBatch", () => {
@@ -75,6 +122,12 @@ describe("EDITOR_SETTINGS_DRAFT_KEYS", () => {
 
   it("includes the saved SQL open target mode", () => {
     expect(EDITOR_SETTINGS_DRAFT_KEYS).toContain("savedSqlOpenTargetMode");
+  });
+
+  it("includes aiSqlApplyTargetMode (#12438)", () => {
+    expect(EDITOR_SETTINGS_DRAFT_KEYS).toContain("aiSqlApplyTargetMode");
+    const draft = editorSettingsDraftFromSettings(makeSettings({ aiSqlApplyTargetMode: "new" } as Partial<EditorSettings>));
+    expect(draft.aiSqlApplyTargetMode).toBe("new");
   });
 
   it("includes the privacy-safe welcome page mode", () => {
@@ -191,6 +244,15 @@ describe("EDITOR_SETTINGS_DRAFT_KEYS", () => {
     expect(editorSettingsDraftChanged(draft, base)).toBe(true);
     expect(editorSettingsPatchFromDraft(draft, base)).toEqual({ functionCompletionIncludeParams: false });
   });
+
+  it("includes sequenceCompletionEnabled in draft keys, draft conversion, and patch", () => {
+    expect(EDITOR_SETTINGS_DRAFT_KEYS).toContain("sequenceCompletionEnabled");
+    const draft = editorSettingsDraftFromSettings(makeSettings({ sequenceCompletionEnabled: false }));
+    const base = editorSettingsDraftFromSettings(makeSettings({ sequenceCompletionEnabled: true }));
+    expect(draft.sequenceCompletionEnabled).toBe(false);
+    expect(editorSettingsDraftChanged(draft, base)).toBe(true);
+    expect(editorSettingsPatchFromDraft(draft, base)).toEqual({ sequenceCompletionEnabled: false });
+  });
 });
 
 describe("editorSettingsDraftFromSettings", () => {
@@ -225,12 +287,14 @@ describe("editorSettingsDraftFromSettings", () => {
     expect(base.sqlVariableSyntaxOverrides).toEqual({ mysql: { shell: false } });
   });
 
-  it("does not include persisted global timeout values in editor drafts", () => {
+  it("includes persisted global timeout values in editor drafts (#13233)", () => {
+    // 设置页直接展示全局超时后（issue #13233），草稿必须携带落盘值且走同一 normalize 口径；
+    // 未修改时不应产生这两个字段的 patch，避免 Apply 误覆盖。
     const settings = makeSettings({ globalConnectTimeoutSecs: 17, globalQueryTimeoutSecs: 43 });
     const draft = editorSettingsDraftFromSettings(settings);
 
-    expect(draft).not.toHaveProperty("globalConnectTimeoutSecs");
-    expect(draft).not.toHaveProperty("globalQueryTimeoutSecs");
+    expect(draft.globalConnectTimeoutSecs).toBe(17);
+    expect(draft.globalQueryTimeoutSecs).toBe(43);
     expect(editorSettingsPatchFromDraft(draft, draft)).not.toHaveProperty("globalConnectTimeoutSecs");
     expect(editorSettingsPatchFromDraft(draft, draft)).not.toHaveProperty("globalQueryTimeoutSecs");
   });
@@ -522,6 +586,19 @@ describe("editorSettingsDraftFromSettings - ddlOpenMode", () => {
   });
 });
 
+describe("editorSettingsDraftFromSettings - ddlDisplayMode (#16751)", () => {
+  it("maps and tracks the default DDL display mode", () => {
+    const settings = makeSettings({ ddlDisplayMode: "formatted" });
+    const draft = editorSettingsDraftFromSettings(settings);
+    const base = editorSettingsDraftFromSettings(settings);
+
+    expect(draft.ddlDisplayMode).toBe("formatted");
+    draft.ddlDisplayMode = "original";
+    expect(editorSettingsDraftChanged(draft, base)).toBe(true);
+    expect(editorSettingsPatchFromDraft(draft, base)).toEqual({ ddlDisplayMode: "original" });
+  });
+});
+
 describe("editorSettingsDraftChanged - tabLayout", () => {
   it("detects change in tabLayout", () => {
     const settings = makeSettings({ tabLayout: "scroll" });
@@ -632,4 +709,11 @@ describe("editorSettingsDraft - tabMaxWidth", () => {
     const patch = editorSettingsPatchFromDraft(draft, base);
     expect(patch.tabMaxWidth).toBe(240);
   });
+});
+
+it("tracks sidebar hover drafts and normalizes delay before applying", () => {
+  const base = editorSettingsDraftFromSettings(makeSettings({ sidebarHoverEnabled: true, sidebarHoverDelay: 300 }));
+  const changed = { ...base, sidebarHoverEnabled: false, sidebarHoverDelay: 750 };
+  expect(editorSettingsPatchFromDraft(changed, base)).toEqual({ sidebarHoverEnabled: false, sidebarHoverDelay: 750 });
+  expect(editorSettingsPatchFromDraft({ ...base, sidebarHoverDelay: 9999 }, base)).toEqual({ sidebarHoverDelay: 2000 });
 });

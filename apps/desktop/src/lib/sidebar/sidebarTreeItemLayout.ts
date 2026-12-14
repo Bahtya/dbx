@@ -1,4 +1,5 @@
-import type { TreeNode, TreeNodeType } from "@/types/database";
+import type { DatabaseType, TreeNode, TreeNodeType } from "@/types/database";
+import { customTypeCapabilities, supportsOracleTypeAttributeExpansion } from "@/lib/database/databaseObjectCapabilities";
 
 const leafTypes: Set<TreeNodeType> = new Set([
   "column",
@@ -8,6 +9,7 @@ const leafTypes: Set<TreeNodeType> = new Set([
   "event",
   "procedure",
   "function",
+  "postgres-aggregate-functions",
   "synonym",
   "oracle-db-link",
   "package",
@@ -17,7 +19,6 @@ const leafTypes: Set<TreeNodeType> = new Set([
   "type-attribute",
   "type-method",
   "object-browser",
-  "redis-db",
   "mqtt-topic",
   "mq-tenant",
   "etcd-root",
@@ -44,9 +45,11 @@ const leafTypes: Set<TreeNodeType> = new Set([
   "datafile",
 ]);
 
-const fullWidthLabelTypes: Set<TreeNodeType> = new Set(["table", "view", "materialized_view", "procedure", "function", "mongo-collection", "mongo-bucket", "dynamodb-table", "vector-collection", "elasticsearch-index"]);
+// Controls stay viewport-sized. Names, including connections and groups, may
+// contribute their natural width when the user allows horizontal scrolling.
+const nonNaturalWidthTypes: Set<TreeNodeType> = new Set(["table-search-control", "load-more"]);
 
-const emptyContainerTypes: Set<TreeNodeType> = new Set(["saved-sql-root", "saved-sql-folder", "type"]);
+const emptyContainerTypes: Set<TreeNodeType> = new Set(["connection-group", "table-vgroup", "redis-db", "saved-sql-root", "saved-sql-folder", "type"]);
 
 const pinnableTypes: Set<TreeNodeType> = new Set([
   "connection-group",
@@ -68,6 +71,8 @@ const pinnableTypes: Set<TreeNodeType> = new Set([
   "vector-collection",
   "elasticsearch-index",
   "nacos-namespace",
+  "saved-sql-root",
+  "oracle-db-links",
 ]);
 
 const commentTypes: Set<TreeNodeType> = new Set(["connection", "schema", "table", "view", "materialized_view", "column", "procedure", "function", "trigger", "sequence", "synonym", "package", "mongo-collection", "dynamodb-table", "vector-collection", "elasticsearch-index"]);
@@ -79,6 +84,7 @@ export function treeItemPaddingLeft(depth: number, indentPx = SIDEBAR_INDENT_DEF
 }
 
 export const trailingCommentGapPx = 8;
+export const sidebarRightCommentMaxWidthPx = 240;
 export const sidebarPinnedActionSlotWidthPx = 24;
 
 export function trailingCommentAvailableWidth(containerWidth: number, leadingWidth: number): number {
@@ -102,7 +108,11 @@ export interface SidebarTreeNaturalWidthItem {
   depth: number;
   label: string;
   usesNaturalWidth: boolean;
+  trailingText?: string;
   trailingWidth?: number;
+  leadingWidth?: number;
+  comment?: string;
+  rightAlignedComment?: boolean;
 }
 
 // Right padding, expander/icon widths and the two flex gaps before the label.
@@ -113,7 +123,10 @@ export function sidebarTreeNaturalContentWidth(items: readonly SidebarTreeNatura
   for (const item of items) {
     if (!item.usesNaturalWidth) continue;
     const paddingLeft = item.depth * indentPx + 8;
-    width = Math.max(width, Math.ceil(paddingLeft + sidebarTreeRowChromeWidth + measureText(item.label) + (item.trailingWidth ?? 0)));
+    const labelWidth = Math.max(measureText(item.label), item.leadingWidth ?? 0);
+    const commentWidth = item.comment ? (item.rightAlignedComment ? trailingCommentGapPx + Math.min(sidebarRightCommentMaxWidthPx, measureText(item.comment)) : 16 + measureText(item.comment)) : 0;
+    const trailingWidth = item.trailingText ? trailingCommentGapPx + measureText(item.trailingText) : 0;
+    width = Math.max(width, Math.ceil(paddingLeft + sidebarTreeRowChromeWidth + labelWidth + commentWidth + trailingWidth + (item.trailingWidth ?? 0)));
   }
   return width;
 }
@@ -159,7 +172,8 @@ export function isSidebarCommentAlignableNode(node: TreeNode): boolean {
 }
 
 export function usesFullWidthTreeLabel(type: TreeNodeType, allowHorizontalScroll: boolean, hasTrailingComment = false): boolean {
-  return allowHorizontalScroll && !hasTrailingComment && fullWidthLabelTypes.has(type);
+  void hasTrailingComment;
+  return allowHorizontalScroll && !nonNaturalWidthTypes.has(type) && !type.startsWith("group-") && type !== "type-attributes" && type !== "type-methods";
 }
 
 export function treeLabelWidthClass({ fullWidth, hasTrailingComment, hasInlineAction = false, alignLeading = false }: { fullWidth: boolean; hasTrailingComment: boolean; hasInlineAction?: boolean; alignLeading?: boolean }): string {
@@ -175,14 +189,38 @@ export function canTreeNodeExpand(type: TreeNodeType): boolean {
   return !leafTypes.has(type);
 }
 
-export function canTreeNodeShowExpander({ type, childCount, explicitContainer = false }: { type: TreeNodeType; childCount?: number; explicitContainer?: boolean }): boolean {
+export function canTreeNodeShowExpander({ type, childCount, explicitContainer = false, childrenLoaded = false }: { type: TreeNodeType; childCount?: number; explicitContainer?: boolean; childrenLoaded?: boolean }): boolean {
   if (!canTreeNodeExpand(type) && !((type === "package" || type === "type") && explicitContainer)) return false;
-  // An empty type node only hides its expander when it is not an explicitly
-  // marked container. Xugu TYPE specifications use explicitContainer to lazy
-  // load members even when childCount is currently 0; PostgreSQL-family types
-  // without members rely on the caller's hasMembers gate instead.
-  if (childCount === 0 && emptyContainerTypes.has(type) && !explicitContainer) return false;
+  // Empty static containers and loaded nodes with zero children have nothing to
+  // expand. Unloaded lazy containers keep their expander so users can fetch
+  // children via click or ArrowRight.
+  if (childCount === 0 && (childrenLoaded || (emptyContainerTypes.has(type) && !explicitContainer))) return false;
   return true;
+}
+
+export function canSidebarTreeNodeShowExpander(
+  node: TreeNode,
+  options?: {
+    databaseType?: DatabaseType;
+    childrenLoaded?: boolean;
+    hasActiveChildSearch?: boolean;
+  },
+): boolean {
+  const childCount = node.children?.length ?? 0;
+  const childrenLoaded = Boolean(options?.childrenLoaded) && !node.isLoading && !options?.hasActiveChildSearch;
+  // PostgreSQL-family custom types: only show the expander when the type has
+  // loadable members; types without members (enum/domain/range/base) do not
+  // expand even if the catalog row lists child metadata.
+  if (node.type === "type" && customTypeCapabilities(options?.databaseType).details) {
+    if (childCount === 0 && childrenLoaded) return false;
+    return node.hasMembers === true || (node.hasMembers === undefined && supportsOracleTypeAttributeExpansion(options?.databaseType));
+  }
+  return canTreeNodeShowExpander({
+    type: node.type,
+    childCount,
+    childrenLoaded,
+    explicitContainer: node.type === "oracle-db-links" || (node.type === "package" && node.children !== undefined) || node.xuguTypeMembersExpandable === true,
+  });
 }
 
 export function canTreeNodePin(type: TreeNodeType): boolean {

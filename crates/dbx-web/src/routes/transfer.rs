@@ -33,6 +33,9 @@ fn send_transfer_progress(channel: &TransferProgressChannel, progress: &transfer
 
 fn terminal_transfer_error(req: &TransferRequest, error: impl ToString) -> transfer::TransferProgress {
     transfer::TransferProgress {
+        oracle_package_approval: None,
+        oracle_package_preflight: None,
+        oracle_routine_operation: None,
         transfer_id: req.transfer_id.clone(),
         table: String::new(),
         table_index: 0,
@@ -65,6 +68,8 @@ async fn finish_transfer_channel(state: &Arc<WebState>, transfer_id: &str, chann
 pub struct StartTransferRequest {
     pub request: TransferRequest,
     pub operation_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub skip_target_foreign_key_checks: bool,
 }
 
 #[derive(Deserialize)]
@@ -84,9 +89,14 @@ pub async fn start_transfer(
     Json(body): Json<StartTransferRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let operation_timeout_secs = body.operation_timeout_secs;
+    let skip_target_foreign_key_checks = body.skip_target_foreign_key_checks;
     let req = body.request;
+    transfer::check_data_charset_transfer(&state.app, &req).await.map_err(AppError::from)?;
     transfer::validate_transfer_request(&req).map_err(AppError::from)?;
     transfer::validate_transfer_operation_timeout(operation_timeout_secs).map_err(AppError::from)?;
+    transfer::validate_transfer_target_foreign_key_checks(&state.app, &req, skip_target_foreign_key_checks)
+        .await
+        .map_err(AppError::from)?;
 
     // Demo mode skips connection-backed validation: the simulated web build may not
     // carry the requested connections, and the spawned task reports failures as
@@ -204,16 +214,20 @@ pub async fn start_transfer(
 
         let task_transfer_id = req.transfer_id.clone();
         let progress_channel_for_run = progress_channel.clone();
-        let terminal = dbx_core::transfer_runner::run_transfer(
-            app,
-            req,
-            source_db_type,
-            target_db_type,
-            source_pool_key,
-            target_pool_key,
-            history,
-            operation_timeout_secs,
-            move |progress| send_transfer_progress(&progress_channel_for_run, &progress),
+        let checks_disabled_pool = skip_target_foreign_key_checks.then(|| target_pool_key.clone());
+        let terminal = transfer::with_transfer_target_foreign_key_checks_disabled(
+            checks_disabled_pool,
+            dbx_core::transfer_runner::run_transfer(
+                app,
+                req,
+                source_db_type,
+                target_db_type,
+                source_pool_key,
+                target_pool_key,
+                history,
+                operation_timeout_secs,
+                move |progress| send_transfer_progress(&progress_channel_for_run, &progress),
+            ),
         )
         .await;
         send_transfer_progress(&progress_channel, &terminal);
@@ -314,12 +328,14 @@ mod tests {
     use axum::response::IntoResponse;
     use dbx_core::connection::AppState;
     use dbx_core::models::connection::{
-        default_connect_timeout_secs, default_idle_timeout_secs, default_keepalive_interval_secs,
-        default_query_timeout_secs, ConnectionConfig, DatabaseType,
+        default_connect_timeout_secs, default_idle_disconnect_secs, default_idle_timeout_secs,
+        default_keepalive_interval_secs, default_manual_transaction_timeout_secs, default_query_timeout_secs,
+        ConnectionConfig, DatabaseType,
     };
     use dbx_core::persistence::task_history::{TaskRunItemsQuery, TaskRunStatus, TransferObjectSelectionMode};
     use dbx_core::transfer::{
-        TransferContent, TransferMode, TransferOwnershipPolicy, TransferRequest, TransferTableNameCase,
+        TransferColumnNameCase, TransferContent, TransferMode, TransferOwnershipPolicy, TransferRequest,
+        TransferTableNameCase,
     };
 
     fn sqlite_config(id: &str, path: &str) -> ConnectionConfig {
@@ -347,13 +363,19 @@ mod tests {
             show_system_schemas: false,
             sidebar_auto_load_all_tables: false,
             show_database_links: None,
+            show_native_jobs: None,
+            show_user_admin: None,
             attached_databases: Vec::new(),
             init_script: None,
             color: None,
             transport_layers: Vec::new(),
             connect_timeout_secs: default_connect_timeout_secs(),
             query_timeout_secs: default_query_timeout_secs(),
+
+            write_timeout_secs: 0,
             idle_timeout_secs: default_idle_timeout_secs(),
+            manual_transaction_timeout_secs: default_manual_transaction_timeout_secs(),
+            idle_disconnect_secs: default_idle_disconnect_secs(),
             keepalive_interval_secs: default_keepalive_interval_secs(),
             ssl: false,
             ca_cert_path: String::new(),
@@ -391,6 +413,7 @@ mod tests {
             is_production: false,
             production_databases: vec![],
             production_badge_scope: None,
+            watermark: None,
             database_info: None,
         }
     }
@@ -421,10 +444,13 @@ mod tests {
             create_table: false,
             drop_target_before_create: false,
             drop_target_confirmed: false,
+            target_table_names: Default::default(),
+            oracle_packages: None,
             content: TransferContent::DataOnly,
             objects: Some(Vec::new()),
             mode: TransferMode::Append,
             target_table_name_case: TransferTableNameCase::Preserve,
+            target_column_name_case: TransferColumnNameCase::Preserve,
             quote_target_column_names: true,
             ownership_policy: TransferOwnershipPolicy::Preserve,
             batch_size: 1000,
@@ -447,7 +473,11 @@ mod tests {
         let transfer_id = req.transfer_id.clone();
         let response = start_transfer(
             State(state.clone()),
-            Json(StartTransferRequest { request: req, operation_timeout_secs: None }),
+            Json(StartTransferRequest {
+                request: req,
+                operation_timeout_secs: None,
+                skip_target_foreign_key_checks: false,
+            }),
         )
         .await
         .unwrap();
@@ -455,7 +485,11 @@ mod tests {
 
         let duplicate = start_transfer(
             State(state.clone()),
-            Json(StartTransferRequest { request: transfer_request("src", "dst", &dir), operation_timeout_secs: None }),
+            Json(StartTransferRequest {
+                request: transfer_request("src", "dst", &dir),
+                operation_timeout_secs: None,
+                skip_target_foreign_key_checks: false,
+            }),
         )
         .await
         .unwrap_err();
@@ -527,7 +561,11 @@ mod tests {
         let transfer_id = req.transfer_id.clone();
         let _ = start_transfer(
             State(state.clone()),
-            Json(StartTransferRequest { request: req, operation_timeout_secs: None }),
+            Json(StartTransferRequest {
+                request: req,
+                operation_timeout_secs: None,
+                skip_target_foreign_key_checks: false,
+            }),
         )
         .await
         .unwrap();

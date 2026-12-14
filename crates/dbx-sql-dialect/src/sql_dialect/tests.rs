@@ -16,6 +16,18 @@ fn transfer_identifier_policy_preserves_legacy_output() {
 }
 
 #[test]
+fn tdengine_transfer_identifiers_use_backticks() {
+    // #14540: TDengine treats double quotes as string literals, so every
+    // export/transfer identifier must take the backtick family instead of the
+    // ANSI default arm.
+    assert_eq!(quote_transfer_identifier("device_desc", &DatabaseType::Tdengine), "`device_desc`");
+    assert_eq!(
+        qualified_transfer_table("device_desc", "demo_db", &DatabaseType::Tdengine, None),
+        "`demo_db`.`device_desc`"
+    );
+}
+
+#[test]
 fn backtick_family_predicate_matches_quoting() {
     // `uses_backtick_identifier_quoting` is the single source of truth the "Standard
     // SQL" export dialect consults to decide when to deviate from ANSI double
@@ -246,7 +258,7 @@ fn maps_table_pagination_strategy_by_database_type() {
     assert_eq!(table_pagination_strategy(Some(DatabaseType::OceanbaseOracle)), TablePaginationStrategy::Rownum);
     assert_eq!(table_pagination_strategy(Some(DatabaseType::Questdb)), TablePaginationStrategy::QuestDbLimit);
     assert_eq!(table_pagination_strategy(Some(DatabaseType::Oracle)), TablePaginationStrategy::Rownum);
-    assert_eq!(table_pagination_strategy(Some(DatabaseType::Oscar)), TablePaginationStrategy::Rownum);
+    assert_eq!(table_pagination_strategy(Some(DatabaseType::Oscar)), TablePaginationStrategy::LimitOffset);
     assert_eq!(table_pagination_strategy(Some(DatabaseType::Cassandra)), TablePaginationStrategy::AgentMaxRows);
     assert_eq!(
         pagination_strategy(Some(DatabaseType::Cassandra), PaginationContext::BoundedRead),
@@ -270,12 +282,103 @@ fn maps_table_pagination_strategy_by_database_type() {
     );
     assert_eq!(
         pagination_strategy(Some(DatabaseType::Oracle), PaginationContext::UserQuery),
-        TablePaginationStrategy::Unbounded
+        TablePaginationStrategy::Rownum
     );
     assert_eq!(table_pagination_strategy(Some(DatabaseType::Jdbc)), TablePaginationStrategy::AgentMaxRows);
+    for trino_family in [DatabaseType::Trino, DatabaseType::PrestoSql] {
+        assert_eq!(table_pagination_strategy(Some(trino_family)), TablePaginationStrategy::OffsetLimit);
+        assert_eq!(
+            pagination_strategy(Some(trino_family), PaginationContext::BoundedRead),
+            TablePaginationStrategy::OffsetLimit
+        );
+        assert_eq!(
+            pagination_strategy(Some(trino_family), PaginationContext::UserQuery),
+            TablePaginationStrategy::LimitOffset
+        );
+    }
     // Both Spanner dialects support `LIMIT n OFFSET m`; pin the fallback.
     assert_eq!(table_pagination_strategy(Some(DatabaseType::Spanner)), TablePaginationStrategy::LimitOffset);
     assert_eq!(table_pagination_strategy(None), TablePaginationStrategy::LimitOffset);
+}
+
+/// #14604: Teradata rejects `LIMIT`, so a user query must run unmodified and rely
+/// on the agent's row cap instead of a rewritten page.
+#[test]
+fn keeps_teradata_user_queries_unrewritten_because_it_has_no_limit_clause() {
+    assert_eq!(
+        pagination_strategy(Some(DatabaseType::Teradata), PaginationContext::UserQuery),
+        TablePaginationStrategy::AgentMaxRows
+    );
+    // Table previews and bounded reads were pinned to `LimitOffset` when the user-query
+    // route landed; the pinned follow-up now pages them with `TOP n` / `ROW_NUMBER()`
+    // instead of the `LIMIT` Teradata cannot parse.
+    assert_eq!(
+        pagination_strategy(Some(DatabaseType::Teradata), PaginationContext::TablePreview),
+        TablePaginationStrategy::TeradataTop
+    );
+    assert_eq!(
+        pagination_strategy(Some(DatabaseType::Teradata), PaginationContext::BoundedRead),
+        TablePaginationStrategy::TeradataTop
+    );
+}
+
+#[test]
+fn oscar_table_data_pages_use_one_limit_pagination_form_without_rownum() {
+    let options = TableDataSelectSqlOptions {
+        database_type: Some(DatabaseType::Oscar),
+        schema: Some("SYSDBA".to_string()),
+        table_name: "USERS".to_string(),
+        table_type: Some("TABLE".to_string()),
+        primary_keys: vec!["ID".to_string()],
+        columns: vec!["ID".to_string(), "NAME".to_string()],
+        order_by: Some("\"ID\" ASC".to_string()),
+        limit: Some(100),
+        offset: Some(0),
+        ..Default::default()
+    };
+
+    // OSCAR rejects a statement that combines ROWNUM with a LIMIT. The JDBC
+    // agent always caps table-data statements with setMaxRows(), so table
+    // previews must not also wrap the statement in ROWNUM: a later page's
+    // ROWNUM bound (offset + limit) exceeds the driver cap and the server
+    // reports "rownum and limit cannot be mixed" (#13515).
+    let first_page = build_table_data_select_sql(options.clone());
+    assert_eq!(first_page, "SELECT \"ID\", \"NAME\" FROM \"SYSDBA\".\"USERS\" ORDER BY \"ID\" ASC LIMIT 100;");
+    assert!(!first_page.to_ascii_uppercase().contains("ROWNUM"), "{first_page}");
+
+    let second_page = build_table_data_select_sql(TableDataSelectSqlOptions { offset: Some(100), ..options });
+    assert_eq!(
+        second_page,
+        "SELECT \"ID\", \"NAME\" FROM \"SYSDBA\".\"USERS\" ORDER BY \"ID\" ASC LIMIT 100 OFFSET 100;"
+    );
+    assert!(!second_page.to_ascii_uppercase().contains("ROWNUM"), "{second_page}");
+}
+
+#[test]
+fn trino_and_presto_table_data_pages_use_offset_before_limit() {
+    // Trino and PrestoDB both put `OFFSET` before the row limit, so
+    // `LIMIT n OFFSET m` is a syntax error and every table data page after
+    // the first failed (#15231). `FETCH FIRST` is not a safe replacement
+    // across the family: PrestoDB only learned it in 0.280, and older
+    // PrestoDB parses `FETCH` as a table alias, so even page 1 failed
+    // ("mismatched input 'FIRST'", #16800). `OFFSET m LIMIT n` is accepted
+    // by both engines on every release.
+    for database_type in [DatabaseType::Trino, DatabaseType::PrestoSql] {
+        let options = TableDataSelectSqlOptions {
+            database_type: Some(database_type),
+            schema: Some("demo".to_string()),
+            table_name: "orders".to_string(),
+            limit: Some(100),
+            offset: Some(0),
+            ..Default::default()
+        };
+
+        let first_page = build_table_data_select_sql(options.clone());
+        assert_eq!(first_page, "SELECT * FROM \"demo\".\"orders\" LIMIT 100");
+
+        let second_page = build_table_data_select_sql(TableDataSelectSqlOptions { offset: Some(100), ..options });
+        assert_eq!(second_page, "SELECT * FROM \"demo\".\"orders\" OFFSET 100 LIMIT 100");
+    }
 }
 
 #[test]
@@ -581,6 +684,32 @@ fn jdbc_table_data_qualifies_schema_without_forcing_identifier_quotes() {
 }
 
 #[test]
+fn opengauss_table_data_uses_compatibility_identifier_quote() {
+    // openGauss keeps the PostgreSQL catalog but switches identifier quoting with
+    // the database compatibility mode: B/MySQL databases reject the double quotes
+    // that A/PG databases require (#13596).
+    let base = TableDataSelectSqlOptions {
+        database_type: Some(DatabaseType::OpenGauss),
+        schema: Some("dbx-demo".to_string()),
+        table_name: "order".to_string(),
+        limit: Some(25),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        build_table_data_select_sql(TableDataSelectSqlOptions {
+            identifier_quote: Some("`".to_string()),
+            ..base.clone()
+        }),
+        "SELECT * FROM `dbx-demo`.`order` LIMIT 25;"
+    );
+    assert_eq!(
+        build_table_data_select_sql(TableDataSelectSqlOptions { identifier_quote: Some("\"".to_string()), ..base }),
+        "SELECT * FROM \"dbx-demo\".\"order\" LIMIT 25;"
+    );
+}
+
+#[test]
 fn builds_table_data_where_and_schema_queries() {
     assert_eq!(
         build_count_table_sql(Some(DatabaseType::Kingbase), Some("cqbq_ls"), "actionlogs"),
@@ -711,6 +840,32 @@ fn builds_table_data_where_and_schema_queries() {
         }),
         "SELECT FIRST 100 * FROM gbasedbt.connection_smoke"
     );
+    assert_eq!(
+        build_table_data_select_sql(TableDataSelectSqlOptions {
+            database_type: Some(DatabaseType::Gbase8s),
+            schema: Some("gbasedbt".to_string()),
+            table_name: "v_orders".to_string(),
+            limit: Some(100),
+            ..Default::default()
+        }),
+        "SELECT FIRST 100 * FROM v_orders"
+    );
+    assert_eq!(
+        build_table_data_select_sql(TableDataSelectSqlOptions {
+            database_type: Some(DatabaseType::Gbase8s),
+            identifier_quote: Some(String::new()),
+            schema: Some("gbasedbt".to_string()),
+            table_name: "v_orders".to_string(),
+            limit: Some(100),
+            ..Default::default()
+        }),
+        "SELECT FIRST 100 * FROM v_orders"
+    );
+    assert_eq!(
+        build_count_table_sql(Some(DatabaseType::Gbase8s), Some("gbasedbt"), "v_orders"),
+        "SELECT COUNT(*) AS row_count FROM v_orders"
+    );
+    assert_eq!(qualified_table_name(Some(DatabaseType::Gbase8s), Some("gbasedbt"), "v_orders"), "v_orders");
     assert_eq!(
         build_table_data_select_sql(TableDataSelectSqlOptions {
             database_type: Some(DatabaseType::Gaussdb),
@@ -995,10 +1150,31 @@ fn builds_mysql_table_data_large_value_previews_without_truncating_keys() {
     assert!(sql.contains("CONCAT('T:4096:', LENGTH(`payload`)) AS `__DBX_LARGE_VALUE_BYTES_T_1`"));
     assert!(sql.contains("LEFT(`raw_value`, 4097) AS `raw_value`"));
     assert!(sql.contains("CONCAT('B:4096:', LENGTH(`raw_value`)) AS `__DBX_LARGE_VALUE_BYTES_B_2`"));
-    assert!(sql.contains("LEFT(`metadata`, 4097) AS `metadata`"));
-    assert!(sql.contains("CONCAT('T:4096:', LENGTH(`metadata`)) AS `__DBX_LARGE_VALUE_BYTES_J_3`"));
+    assert!(sql.contains("LEFT(CAST(`metadata` AS CHAR), 4097) AS `metadata`"));
+    assert!(sql.contains("CONCAT('T:4096:', LENGTH(CAST(`metadata` AS CHAR))) AS `__DBX_LARGE_VALUE_BYTES_J_3`"));
     assert!(!sql.contains("OCTET_LENGTH"));
     assert!(!sql.contains("__DBX_LARGE_VALUE_BYTES_0"));
+}
+
+#[test]
+fn casts_mysql_json_columns_before_previewing_them() {
+    // MatrixOne and other MySQL-protocol servers have no `left(json, integer)`
+    // overload and reject a JSON column holding a non-string scalar with
+    // `invalid argument function left, bad value [JSON BIGINT]` (#16799).
+    let sql = build_table_data_select_sql(TableDataSelectSqlOptions {
+        database_type: Some(DatabaseType::Mysql),
+        table_name: "drawing_source".to_string(),
+        primary_keys: vec!["source_id".to_string()],
+        columns: vec!["source_id".to_string(), "source_payload".to_string()],
+        column_types: vec!["char(64)".to_string(), "json".to_string()],
+        large_value_preview_size: Some(4194),
+        limit: Some(500),
+        ..Default::default()
+    });
+
+    assert!(sql.contains("LEFT(CAST(`source_payload` AS CHAR), 4195) AS `source_payload`"));
+    assert!(sql.contains("CONCAT('T:4194:', LENGTH(CAST(`source_payload` AS CHAR))) AS `__DBX_LARGE_VALUE_BYTES_J_1`"));
+    assert!(!sql.contains("LEFT(`source_payload`"));
 }
 
 #[test]
@@ -1090,6 +1266,143 @@ fn builds_db2_table_data_large_value_previews_with_bounded_substr() {
     // 主键列不做预览，且不得生成裸 SUBSTR(col,1,n)（会越界报错）
     assert!(!sql.contains("SUBSTR(\"id\""), "pk should not be previewed: {sql}");
     assert!(!sql.contains("SUBSTR(\"doc\", 1, 4097)"), "must not emit unbounded substr: {sql}");
+}
+
+#[test]
+fn builds_oracle_table_data_large_value_previews_with_bounded_substr() {
+    let sql = build_table_data_select_sql(TableDataSelectSqlOptions {
+        database_type: Some(DatabaseType::Oracle),
+        schema: Some("MESPRD".to_string()),
+        table_name: "API_REQUEST_RESPONSE".to_string(),
+        primary_keys: vec!["ID".to_string()],
+        columns: vec!["ID".to_string(), "REQ_PAYLOAD".to_string(), "RESP_PAYLOAD".to_string(), "RAW_DATA".to_string()],
+        column_types: vec!["NUMBER".to_string(), "CLOB".to_string(), "NCLOB".to_string(), "BLOB".to_string()],
+        large_value_preview_size: Some(8192),
+        limit: Some(100),
+        ..Default::default()
+    });
+
+    // Oracle SQL 结果上限：VARCHAR2 4000 字节（4 字节/字符 → 999+1 字符）、RAW 2000 字节
+    // （RAWTOHEX 翻倍 + "0x" → 1998+1 字节）。外层 ROWNUM 分页按别名重选内层视图的列，
+    // marker 列必须透传到最外层，客户端才能剥离并登记大值单元格。
+    assert!(
+        sql.starts_with(
+            "SELECT \"ID\", \"REQ_PAYLOAD\", \"__DBX_LARGE_VALUE_BYTES_T_1\", \"RESP_PAYLOAD\", \"__DBX_LARGE_VALUE_BYTES_T_2\", \"RAW_DATA\", \"__DBX_LARGE_VALUE_BYTES_B_3\" FROM"
+        ),
+        "outer page projection: {sql}"
+    );
+    assert!(sql.contains("DBMS_LOB.SUBSTR(\"REQ_PAYLOAD\", 1000, 1) AS \"REQ_PAYLOAD\""), "clob preview sql: {sql}");
+    assert!(
+        sql.contains("'T:999:' || DBMS_LOB.GETLENGTH(\"REQ_PAYLOAD\") AS \"__DBX_LARGE_VALUE_BYTES_T_1\""),
+        "clob marker sql: {sql}"
+    );
+    assert!(sql.contains("DBMS_LOB.SUBSTR(\"RESP_PAYLOAD\", 1000, 1) AS \"RESP_PAYLOAD\""), "nclob preview sql: {sql}");
+    assert!(
+        sql.contains("'T:999:' || DBMS_LOB.GETLENGTH(\"RESP_PAYLOAD\") AS \"__DBX_LARGE_VALUE_BYTES_T_2\""),
+        "nclob marker sql: {sql}"
+    );
+    assert!(
+        sql.contains("'0x' || RAWTOHEX(DBMS_LOB.SUBSTR(\"RAW_DATA\", 1999, 1)) AS \"RAW_DATA\""),
+        "blob preview sql: {sql}"
+    );
+    assert!(
+        sql.contains("'B:1998:' || DBMS_LOB.GETLENGTH(\"RAW_DATA\") AS \"__DBX_LARGE_VALUE_BYTES_B_3\""),
+        "blob marker sql: {sql}"
+    );
+    assert!(sql.contains("ROWNUM <= 100"), "rownum page: {sql}");
+    assert!(!sql.contains("SUBSTR(\"ID\""), "pk should not be previewed: {sql}");
+}
+
+#[test]
+fn builds_oracle_table_data_previews_for_small_budgets() {
+    let sql = build_table_data_select_sql(TableDataSelectSqlOptions {
+        database_type: Some(DatabaseType::Oracle),
+        table_name: "documents".to_string(),
+        primary_keys: vec!["ID".to_string()],
+        columns: vec!["ID".to_string(), "BODY".to_string()],
+        column_types: vec!["NUMBER".to_string(), "CLOB".to_string()],
+        large_value_preview_size: Some(200),
+        limit: Some(50),
+        ..Default::default()
+    });
+
+    assert!(sql.contains("DBMS_LOB.SUBSTR(\"BODY\", 201, 1) AS \"BODY\""), "preview sql: {sql}");
+    assert!(
+        sql.contains("'T:200:' || DBMS_LOB.GETLENGTH(\"BODY\") AS \"__DBX_LARGE_VALUE_BYTES_T_1\""),
+        "marker sql: {sql}"
+    );
+}
+
+#[test]
+fn builds_oracle_table_data_previews_for_rowid_keyed_tables() {
+    let sql = build_table_data_select_sql(TableDataSelectSqlOptions {
+        database_type: Some(DatabaseType::Oracle),
+        table_name: "keyless_logs".to_string(),
+        table_type: Some("TABLE".to_string()),
+        primary_keys: vec!["__DBX_ROWID".to_string()],
+        include_row_id: true,
+        columns: vec!["PAYLOAD".to_string(), "CREATED_AT".to_string()],
+        column_types: vec!["CLOB".to_string(), "DATE".to_string()],
+        large_value_preview_size: Some(200),
+        limit: Some(100),
+        ..Default::default()
+    });
+
+    // 无主键基表：内层投影以合成键 ROWIDTOCHAR 开头、FROM 带别名 t，外层按别名重选
+    // __DBX_ROWID 与 marker 列，取全值时按同一合成键回查。marker 下标是结果集位置：
+    // __DBX_ROWID 占第 0 位，PAYLOAD 的 marker 因此是 _T_1（客户端剥离按此校验）。
+    assert!(
+        sql.contains(
+            "SELECT ROWIDTOCHAR(t.ROWID) AS \"__DBX_ROWID\", DBMS_LOB.SUBSTR(\"PAYLOAD\", 201, 1) AS \"PAYLOAD\", 'T:200:' || DBMS_LOB.GETLENGTH(\"PAYLOAD\") AS \"__DBX_LARGE_VALUE_BYTES_T_1\", \"CREATED_AT\" FROM \"keyless_logs\" t"
+        ),
+        "inner projection: {sql}"
+    );
+    assert!(
+        sql.starts_with("SELECT \"__DBX_ROWID\", \"PAYLOAD\", \"__DBX_LARGE_VALUE_BYTES_T_1\", \"CREATED_AT\" FROM"),
+        "outer projection: {sql}"
+    );
+}
+
+#[test]
+fn keeps_oracle_table_data_previews_on_later_pages() {
+    let sql = build_table_data_select_sql(TableDataSelectSqlOptions {
+        database_type: Some(DatabaseType::Oracle),
+        table_name: "documents".to_string(),
+        primary_keys: vec!["ID".to_string()],
+        columns: vec!["ID".to_string(), "BODY".to_string()],
+        column_types: vec!["NUMBER".to_string(), "CLOB".to_string()],
+        large_value_preview_size: Some(200),
+        limit: Some(100),
+        offset: Some(200),
+        ..Default::default()
+    });
+
+    // 第二页起是三层嵌套；中间层 dbx_inner.* 必须把 marker 带到最外层投影。
+    assert!(sql.contains("\"__dbx_row_num\""), "row-number page: {sql}");
+    assert!(
+        sql.starts_with("SELECT \"ID\", \"BODY\", \"__DBX_LARGE_VALUE_BYTES_T_1\" FROM"),
+        "outer projection: {sql}"
+    );
+    assert!(sql.contains("DBMS_LOB.SUBSTR(\"BODY\", 201, 1)"), "inner preview survives: {sql}");
+}
+
+#[test]
+fn skips_oracle_previews_for_columns_without_substr_support() {
+    let sql = build_table_data_select_sql(TableDataSelectSqlOptions {
+        database_type: Some(DatabaseType::Oracle),
+        table_name: "mixed_objects".to_string(),
+        primary_keys: vec!["ID".to_string()],
+        columns: vec!["ID".to_string(), "DOC".to_string(), "LEGACY".to_string()],
+        column_types: vec!["NUMBER".to_string(), "XMLTYPE".to_string(), "LONG".to_string()],
+        large_value_preview_size: Some(200),
+        limit: Some(100),
+        ..Default::default()
+    });
+
+    // XMLTYPE / LONG 没有 DBMS_LOB.SUBSTR 重载，保持原样投影（与旧行为一致）。
+    assert!(!sql.contains("DBMS_LOB"), "no substr for xmltype/long: {sql}");
+    assert!(!sql.contains("__DBX_LARGE_VALUE_BYTES_"), "no markers: {sql}");
+    assert!(sql.contains("\"DOC\""), "xmltype column stays projected: {sql}");
 }
 
 #[test]
@@ -1294,6 +1607,126 @@ fn explicit_table_data_order_is_preserved() {
 }
 
 #[test]
+fn greenplum_servers_do_not_receive_the_system_column_locator() {
+    let base = TableDataSelectSqlOptions {
+        database_type: Some(DatabaseType::Postgres),
+        schema: Some("public".to_string()),
+        table_name: "ao_table".to_string(),
+        table_type: Some("TABLE".to_string()),
+        columns: vec!["id".to_string()],
+        limit: Some(20),
+        include_row_id: true,
+        ..Default::default()
+    };
+
+    // Greenplum reports itself through version(); its segments reject
+    // tableoid/ctid/xmin with "cannot retrieve a system column" (#13227).
+    let greenplum = build_table_data_select_sql(TableDataSelectSqlOptions {
+        server_version: Some("PostgreSQL 9.4.24 (Greenplum Database 6.18.2 build commit:4b1c8322)".to_string()),
+        ..base.clone()
+    });
+    assert_eq!(greenplum, "SELECT * FROM \"public\".\"ao_table\" LIMIT 20;");
+
+    // Real Cloudberry `version()` never contains the "greenplum" word.
+    let cloudberry = build_table_data_select_sql(TableDataSelectSqlOptions {
+        server_version: Some("PostgreSQL 14.4 (Cloudberry Database 1.6.0 build 6f2c4a1)".to_string()),
+        ..base.clone()
+    });
+    assert_eq!(cloudberry, "SELECT * FROM \"public\".\"ao_table\" LIMIT 20;");
+
+    // Hologres rejects `tableoid` in query translation (#15066), whether
+    // identified from `version()` or an explicit driver profile.
+    let hologres_version = build_table_data_select_sql(TableDataSelectSqlOptions {
+        server_version: Some("PostgreSQL 11.12 (Hologres 2.1.18)".to_string()),
+        ..base.clone()
+    });
+    assert_eq!(hologres_version, "SELECT * FROM \"public\".\"ao_table\" LIMIT 20;");
+
+    let hologres_profile = build_table_data_select_sql(TableDataSelectSqlOptions {
+        driver_profile: Some("hologres".to_string()),
+        ..base.clone()
+    });
+    assert_eq!(hologres_profile, "SELECT * FROM \"public\".\"ao_table\" LIMIT 20;");
+
+    // Plain PostgreSQL and unknown versions keep the locator.
+    assert!(build_table_data_select_sql(base.clone()).contains("\"__DBX_ROWID\""));
+    assert!(build_table_data_select_sql(TableDataSelectSqlOptions {
+        server_version: Some("PostgreSQL 16.3".to_string()),
+        ..base
+    })
+    .contains("\"__DBX_ROWID\""));
+}
+
+#[test]
+fn selects_hidden_postgres_tuple_identity_only_for_known_unkeyed_base_tables() {
+    let base = TableDataSelectSqlOptions {
+        database_type: Some(DatabaseType::Postgres),
+        schema: Some("public".to_string()),
+        table_name: "duplicate_rows".to_string(),
+        table_type: Some("TABLE".to_string()),
+        columns: vec!["id".to_string(), "value".to_string()],
+        limit: Some(20),
+        include_row_id: true,
+        ..Default::default()
+    };
+
+    assert_eq!(
+        build_table_data_select_sql(base.clone()),
+        "SELECT tableoid::text || ':' || ctid::text || ':' || xmin::text AS \"__DBX_ROWID\", * FROM \"public\".\"duplicate_rows\" LIMIT 20;"
+    );
+
+    // The sidebar's `listTables` path spells relkind 'r' as `BASE TABLE`; the
+    // locator must be injected for that spelling too.
+    let base_table_spelling = build_table_data_select_sql(TableDataSelectSqlOptions {
+        table_type: Some("BASE TABLE".to_string()),
+        ..base.clone()
+    });
+    assert!(base_table_spelling.contains("ctid"), "BASE TABLE must receive the locator: {base_table_spelling}");
+
+    for table_type in ["PARTITIONED TABLE", "FOREIGN TABLE", "VIEW"] {
+        let sql = build_table_data_select_sql(TableDataSelectSqlOptions {
+            table_type: Some(table_type.to_string()),
+            ..base.clone()
+        });
+        assert!(!sql.contains("ctid"), "{table_type} must not receive a synthetic tuple key: {sql}");
+    }
+
+    let unknown_type = build_table_data_select_sql(TableDataSelectSqlOptions { table_type: None, ..base.clone() });
+    assert!(!unknown_type.contains("ctid"));
+
+    let keyed = build_table_data_select_sql(TableDataSelectSqlOptions { primary_keys: vec!["id".to_string()], ..base });
+    assert!(!keyed.contains("ctid"));
+}
+
+#[test]
+fn hologres_plugin_connections_receive_the_tableoid_locator_for_keyless_tables() {
+    // t8y2/dbx#12647: Hologres connects through the plain PostgreSQL plugin
+    // type, so the frontend gate enables the keyless-table locator and the
+    // click-to-open SELECT projects `tableoid`. Hologres' query translation
+    // layer rejects `tableoid` ("Variable tableoid ... can't be found in query
+    // translation"), so every keyless table fails to open. Hologres also
+    // reports a plain PG-11-style `server_version`, so the gate cannot be
+    // driven off the version string alone. This pins the exact statement the
+    // client emits today; the fix must stop projecting `tableoid` for engines
+    // without system-column support without regressing vanilla PostgreSQL.
+    let sql = build_table_data_select_sql(TableDataSelectSqlOptions {
+        database_type: Some(DatabaseType::Postgres),
+        schema: Some("public".to_string()),
+        table_name: "hologres_keyless_events".to_string(),
+        table_type: Some("TABLE".to_string()),
+        primary_keys: Vec::new(),
+        limit: Some(200),
+        include_row_id: true,
+        ..Default::default()
+    });
+
+    assert_eq!(
+        sql,
+        "SELECT tableoid::text || ':' || ctid::text || ':' || xmin::text AS \"__DBX_ROWID\", * FROM \"public\".\"hologres_keyless_events\" LIMIT 200;"
+    );
+}
+
+#[test]
 fn builds_iris_table_data_sql_with_literal_top_and_ordinary_object() {
     let sql = build_table_data_select_sql(TableDataSelectSqlOptions {
         database_type: Some(DatabaseType::Iris),
@@ -1368,6 +1801,34 @@ fn iris_table_data_sql_quotes_only_delimited_object_names() {
     });
 
     assert_eq!(sql, "SELECT TOP 25 * FROM \"App Schema\".\"Patient Record\"");
+}
+
+#[test]
+fn tdengine_stable_data_tab_read_without_condition_returns_structure_only() {
+    let stable = |inject: bool, where_input: Option<&str>, table_type: &str| {
+        build_table_data_select_sql(TableDataSelectSqlOptions {
+            database_type: Some(DatabaseType::Tdengine),
+            schema: Some("test_db".to_string()),
+            table_name: "meters".to_string(),
+            table_type: Some(table_type.to_string()),
+            limit: Some(100),
+            where_input: where_input.map(str::to_string),
+            guard_unbounded_scan: inject,
+            ..Default::default()
+        })
+    };
+    // Data-tab read of a super table with no condition: no rows, so no full scan.
+    assert_eq!(stable(true, None, "STABLE"), "SELECT tbname, * FROM `test_db`.`meters` LIMIT 0;");
+    assert_eq!(stable(true, Some("  "), "SUPER TABLE"), "SELECT tbname, * FROM `test_db`.`meters` LIMIT 0;");
+    // A user-supplied condition restores the normal page.
+    assert_eq!(
+        stable(true, Some("location = 'beijing'"), "STABLE"),
+        "SELECT tbname, * FROM `test_db`.`meters` WHERE (location = 'beijing') LIMIT 100;"
+    );
+    // Sampling/export callers do not opt in and keep reading the table.
+    assert_eq!(stable(false, None, "STABLE"), "SELECT tbname, * FROM `test_db`.`meters` LIMIT 100;");
+    // Child and ordinary tables are bounded by their own data and stay unaffected.
+    assert_eq!(stable(true, None, "TABLE"), "SELECT * FROM `test_db`.`meters` LIMIT 100;");
 }
 
 #[test]
@@ -1778,6 +2239,58 @@ fn normalizes_where_input_with_multibyte_identifier_prefix() {
     assert_eq!(normalize_where_input(Some("WHERE `客户名称` = '示例客户';")), "`客户名称` = '示例客户'");
 }
 
+// #16555: the footer SQL is rebuilt from the statement that just ran, which already
+// carries the builder's `WHERE ( ... )` wrapper. Re-feeding that text must not nest a
+// second layer, so layers enclosing the whole predicate are dropped here.
+#[test]
+fn normalize_where_input_drops_parentheses_that_enclosed_the_whole_predicate() {
+    assert_eq!(normalize_where_input(Some("(api_param like '%C_TEST_112601%')")), "api_param like '%C_TEST_112601%'");
+    assert_eq!(normalize_where_input(Some("WHERE ((status = 4))")), "status = 4");
+    assert_eq!(normalize_where_input(Some(" ( status = 4 ) ; ")), "status = 4");
+}
+
+#[test]
+fn normalize_where_input_keeps_parentheses_that_are_not_redundant() {
+    // Only a group spanning the whole predicate is redundant.
+    assert_eq!(normalize_where_input(Some("(status = 4) AND (kind = 1)")), "(status = 4) AND (kind = 1)");
+    assert_eq!(normalize_where_input(Some("status IN (1, 2)")), "status IN (1, 2)");
+    assert_eq!(normalize_where_input(Some("(status = 4) OR kind = 1")), "(status = 4) OR kind = 1");
+    // An empty group carries no predicate to unwrap.
+    assert_eq!(normalize_where_input(Some("()")), "()");
+    // Unbalanced input is left exactly as typed.
+    assert_eq!(normalize_where_input(Some("(status = 4")), "(status = 4");
+    assert_eq!(normalize_where_input(Some("status = 4)")), "status = 4)");
+}
+
+#[test]
+fn normalize_where_input_ignores_parentheses_inside_literals_identifiers_and_comments() {
+    assert_eq!(normalize_where_input(Some("(note = '(x)' /* ) */)")), "note = '(x)' /* ) */");
+    assert_eq!(normalize_where_input(Some("(note = ')')")), "note = ')'");
+    assert_eq!(normalize_where_input(Some("(`a)` = 1)")), "`a)` = 1");
+    assert_eq!(normalize_where_input(Some("(\"a)\" = 1)")), "\"a)\" = 1");
+    assert_eq!(normalize_where_input(Some("([a)] = 1)")), "[a)] = 1");
+    assert_eq!(normalize_where_input(Some("(note = 'a''(b' )")), "note = 'a''(b'");
+    // A literal that only ends with a backslash still closes on its real quote.
+    assert_eq!(normalize_where_input(Some(r"(path = 'C:\dir\')")), r"path = 'C:\dir\'");
+}
+
+#[test]
+fn table_data_select_sql_does_not_nest_a_read_back_predicate() {
+    let options = TableDataSelectSqlOptions {
+        database_type: Some(DatabaseType::Mysql),
+        database: Some("zte_crm_eva_mobedeliver_db".to_string()),
+        table_name: "mobile_deliver_interface_log".to_string(),
+        where_input: Some("(api_param like '%C_TEST_112601%')".to_string()),
+        limit: Some(100),
+        ..Default::default()
+    };
+
+    assert_eq!(
+        build_table_data_select_sql_with_database(options, true),
+        "SELECT * FROM `zte_crm_eva_mobedeliver_db`.`mobile_deliver_interface_log` WHERE (api_param like '%C_TEST_112601%') LIMIT 100;"
+    );
+}
+
 // Grid saves re-quote the table identity carried by the query result. For
 // PostgreSQL-family engines reached through an agent-reported identifier quote,
 // `quote_gaussdb_jdbc_identifier` only leaves all-lower-case identifiers
@@ -1835,5 +2348,54 @@ fn postgres_family_table_data_quoting_resolves_folded_identifiers() {
             quote.as_deref()
         ),
         "\"term\".\"mss_check_sales_item\""
+    );
+}
+
+#[test]
+fn transwarp_table_select_uses_backtick_quoting_and_limit_offset_sorting() {
+    assert_eq!(quote_table_identifier(Some(DatabaseType::Transwarp), "user`name"), "`user``name`");
+    assert_eq!(
+        qualified_table_name(Some(DatabaseType::Transwarp), Some("analytics"), "orders"),
+        "`analytics`.`orders`"
+    );
+
+    assert_eq!(
+        build_table_select_sql(TableSelectSqlOptions {
+            database_type: Some(DatabaseType::Transwarp),
+            schema: Some("analytics"),
+            table_name: "orders",
+            columns: &["id".to_string(), "amount".to_string()],
+            order_columns: &["amount".to_string()],
+            limit: 100,
+        }),
+        "SELECT `id`, `amount` FROM `analytics`.`orders` ORDER BY `amount` ASC LIMIT 100;"
+    );
+
+    assert_eq!(
+        build_table_data_select_sql(TableDataSelectSqlOptions {
+            database_type: Some(DatabaseType::Transwarp),
+            schema: Some("analytics".to_string()),
+            table_name: "orders".to_string(),
+            columns: vec!["id".to_string(), "amount".to_string()],
+            order_by: Some("`amount` DESC".to_string()),
+            limit: Some(100),
+            offset: Some(0),
+            ..Default::default()
+        }),
+        "SELECT `id`, `amount` FROM `analytics`.`orders` ORDER BY `amount` DESC LIMIT 100;"
+    );
+
+    assert_eq!(
+        build_table_data_select_sql(TableDataSelectSqlOptions {
+            database_type: Some(DatabaseType::Transwarp),
+            schema: Some("analytics".to_string()),
+            table_name: "orders".to_string(),
+            columns: vec!["id".to_string(), "amount".to_string()],
+            order_by: Some("`amount` DESC".to_string()),
+            limit: Some(100),
+            offset: Some(100),
+            ..Default::default()
+        }),
+        "SELECT `id`, `amount` FROM `analytics`.`orders` ORDER BY `amount` DESC LIMIT 100 OFFSET 100;"
     );
 }

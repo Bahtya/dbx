@@ -13,6 +13,7 @@ import {
   dataTypeLengthUnitValue,
   DATA_TYPE_OPTIONS,
   defaultNewColumnDataType,
+  displayColumnNameWithInvisibleCharacters,
   draftColumnNameForSql,
   getDataTypeLengthUnitOptions,
   getDefaultLengthForType,
@@ -277,6 +278,23 @@ describe("tableStructureEditorState", () => {
     });
   });
 
+  describe("Dameng temporal precision", () => {
+    it("restores timestamp and time precision reported in DATA_SCALE", () => {
+      const drafts = createColumnDrafts(
+        [
+          { name: "updated_at", data_type: "TIMESTAMP", numeric_scale: 6, is_nullable: true, column_default: null, is_primary_key: false },
+          { name: "created_at", data_type: "TIMESTAMP", numeric_scale: 0, is_nullable: true, column_default: null, is_primary_key: false },
+          { name: "clock_time", data_type: "TIME", numeric_scale: 3, is_nullable: true, column_default: null, is_primary_key: false },
+        ],
+        "dameng",
+      );
+
+      expect(drafts.map((column) => column.dataType)).toEqual(["TIMESTAMP(6)", "TIMESTAMP(0)", "TIME(3)"]);
+      expect(drafts.map((column) => column.original?.data_type)).toEqual(drafts.map((column) => column.dataType));
+      expect(hasExistingColumnTypeChange(drafts)).toBe(false);
+    });
+  });
+
   describe("PostgreSQL temporal precision", () => {
     it("keeps the time-zone qualifier returned by PostgreSQL metadata", () => {
       const drafts = createColumnDrafts(
@@ -385,6 +403,40 @@ describe("tableStructureEditorState", () => {
     expect(canEditStructuredTriggerDraft("sqlserver", existing)).toBe(true);
     expect(
       canEditStructuredTriggerDraft("oracle", {
+        id: "new:trigger",
+        name: "ORDERS_AUDIT",
+        timing: "AFTER EACH ROW",
+        event: "INSERT",
+        statement: "BEGIN NULL; END;",
+        markedForDrop: false,
+      }),
+    ).toBe(true);
+  });
+
+  it("allows existing Dameng trigger drafts to be edited only without a WHEN clause or complete source", () => {
+    const [existing, withCondition, completeSource] = createTriggerDrafts([
+      { name: "ORDERS_AUDIT", timing: "AFTER EACH ROW", event: "INSERT", statement: "BEGIN NULL; END;", enabled: true },
+      {
+        name: "ORDERS_WHEN",
+        timing: "BEFORE EACH ROW",
+        event: "INSERT",
+        statement: "BEGIN NULL; END;",
+        condition: "NEW.ID > 0",
+      },
+      {
+        name: "ORDERS_FULL",
+        timing: "BEFORE EACH ROW",
+        event: "INSERT",
+        statement: 'CREATE OR REPLACE TRIGGER "APP"."ORDERS_FULL" BEFORE INSERT ON "APP"."ORDERS" FOR EACH ROW BEGIN NULL; END;',
+      },
+    ]);
+    if (!existing || !withCondition || !completeSource) throw new Error("expected existing trigger drafts");
+
+    expect(canEditStructuredTriggerDraft("dameng", existing)).toBe(true);
+    expect(canEditStructuredTriggerDraft("dameng", withCondition)).toBe(false);
+    expect(canEditStructuredTriggerDraft("dameng", completeSource)).toBe(false);
+    expect(
+      canEditStructuredTriggerDraft("dameng", {
         id: "new:trigger",
         name: "ORDERS_AUDIT",
         timing: "AFTER EACH ROW",
@@ -1169,5 +1221,26 @@ describe("draftColumnNameForSql", () => {
     expect(draftColumnNameForSql("  content1", "  content1")).toBe("  content1");
     expect(draftColumnNameForSql("content1 ", "content1 ")).toBe("content1 ");
     expect(draftColumnNameForSql("plain", "plain")).toBe("plain");
+  });
+});
+
+describe("displayColumnNameWithInvisibleCharacters", () => {
+  it("leaves ordinary names untouched", () => {
+    expect(displayColumnNameWithInvisibleCharacters("order_id")).toBe("order_id");
+    expect(displayColumnNameWithInvisibleCharacters("金额 amount")).toBe("金额 amount");
+  });
+
+  it("spells out control, format and non-ASCII space characters", () => {
+    expect(displayColumnNameWithInvisibleCharacters("id\u200B")).toBe("id\\u200B");
+    expect(displayColumnNameWithInvisibleCharacters("a\u00A0b")).toBe("a\\u00A0b");
+    expect(displayColumnNameWithInvisibleCharacters("a\u3000b")).toBe("a\\u3000b");
+    expect(displayColumnNameWithInvisibleCharacters("a\tb")).toBe("a\\u0009b");
+    expect(displayColumnNameWithInvisibleCharacters("a\uFEFFb")).toBe("a\\uFEFFb");
+  });
+
+  it("reveals leading and trailing ASCII spaces but keeps inner spaces", () => {
+    expect(displayColumnNameWithInvisibleCharacters("currency ")).toBe("currency\\u0020");
+    expect(displayColumnNameWithInvisibleCharacters(" currency")).toBe("\\u0020currency");
+    expect(displayColumnNameWithInvisibleCharacters("first name")).toBe("first name");
   });
 });

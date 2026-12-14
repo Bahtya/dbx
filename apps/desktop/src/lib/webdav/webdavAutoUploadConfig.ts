@@ -1,21 +1,40 @@
 import type { SyncSelection, WebDavConfig } from "@/lib/backend/api";
 import { safeLocalStorageGet, safeLocalStorageSet } from "@/lib/backend/safeStorage";
+import { clearLastUploadAt, readBackupSelection, readLastSuccessfulSync, readLastUploadAt, recordSyncSuccess, writeBackupSelection, writeLastUploadAt, type FileSyncTargetStateKeys } from "@/lib/cloudSync/fileSyncTargetState";
 
 export const WEB_DAV_BACKUP_SELECTION_STORAGE_KEY = "dbx-webdav-backup-selection";
 export const WEB_DAV_LAST_SUCCESSFUL_SYNC_STORAGE_KEY = "dbx-webdav-last-successful-sync";
 export const WEB_DAV_SYNC_SUCCESS_EVENT = "dbx:webdav-sync-succeeded";
 export const SYNC_METHOD_STORAGE_KEY = "dbx-sync-method";
-export const WEB_DAV_AUTO_UPLOAD_STORAGE_KEYS = ["dbx-webdav-endpoint", "dbx-webdav-username", "dbx-webdav-user-agent", "dbx-webdav-remote-path", "dbx-webdav-auto-upload-enabled", "dbx-webdav-auto-upload-interval-minutes", WEB_DAV_BACKUP_SELECTION_STORAGE_KEY] as const;
+export const WEB_DAV_LAST_UPLOAD_AT_STORAGE_KEY = "dbx-webdav-last-upload-at";
+export const WEB_DAV_AUTO_UPLOAD_CONFIG_CHANGED_EVENT = "dbx:webdav-auto-upload-config-changed";
+const WEB_DAV_TARGET_STATE_KEYS: FileSyncTargetStateKeys = {
+  lastSuccessfulSync: WEB_DAV_LAST_SUCCESSFUL_SYNC_STORAGE_KEY,
+  lastUploadAt: WEB_DAV_LAST_UPLOAD_AT_STORAGE_KEY,
+  backupSelection: WEB_DAV_BACKUP_SELECTION_STORAGE_KEY,
+  syncSuccessEvent: WEB_DAV_SYNC_SUCCESS_EVENT,
+  configChangedEvent: WEB_DAV_AUTO_UPLOAD_CONFIG_CHANGED_EVENT,
+};
+export const WEB_DAV_AUTO_UPLOAD_STORAGE_KEYS = [
+  "dbx-webdav-endpoint",
+  "dbx-webdav-username",
+  "dbx-webdav-user-agent",
+  "dbx-webdav-remote-path",
+  "dbx-webdav-auto-upload-enabled",
+  "dbx-webdav-auto-upload-interval-minutes",
+  WEB_DAV_BACKUP_SELECTION_STORAGE_KEY,
+  WEB_DAV_LAST_UPLOAD_AT_STORAGE_KEY,
+] as const;
 
 export const DEFAULT_WEB_DAV_REMOTE_PATH = "DBX/sync/snapshot.json";
 export const DEFAULT_WEB_DAV_AUTO_UPLOAD_INTERVAL_MINUTES = 30;
 export const MAX_WEB_DAV_AUTO_UPLOAD_INTERVAL_MINUTES = 365 * 24 * 60;
 
-export type SyncMethod = "webdav" | "snippet" | "local";
+export type SyncMethod = "webdav" | "s3" | "snippet" | "local";
 
 export function readSyncMethod(): SyncMethod {
   const value = safeLocalStorageGet(SYNC_METHOD_STORAGE_KEY);
-  return value === "snippet" || value === "local" ? value : "webdav";
+  return value === "s3" || value === "snippet" || value === "local" ? value : "webdav";
 }
 
 export function writeSyncMethod(value: SyncMethod) {
@@ -28,12 +47,7 @@ export interface WebDavAutoUploadConfig {
   webDavConfig: WebDavConfig | null;
 }
 
-interface StoredWebDavSyncSuccess {
-  target: string;
-  completedAt: string;
-}
-
-function webDavSyncTarget(config: WebDavConfig): string {
+export function webDavSyncTarget(config: WebDavConfig): string {
   return JSON.stringify({
     endpoint: config.endpoint.trim(),
     username: config.username?.trim() || "",
@@ -42,24 +56,11 @@ function webDavSyncTarget(config: WebDavConfig): string {
 }
 
 export function readWebDavLastSuccessfulSync(config: WebDavConfig): string | null {
-  const serialized = safeLocalStorageGet(WEB_DAV_LAST_SUCCESSFUL_SYNC_STORAGE_KEY);
-  if (!serialized) return null;
-
-  try {
-    const stored = JSON.parse(serialized) as Partial<StoredWebDavSyncSuccess>;
-    if (stored.target !== webDavSyncTarget(config) || typeof stored.completedAt !== "string") return null;
-    return Number.isFinite(Date.parse(stored.completedAt)) ? stored.completedAt : null;
-  } catch {
-    return null;
-  }
+  return readLastSuccessfulSync(WEB_DAV_TARGET_STATE_KEYS, webDavSyncTarget(config));
 }
 
 export function recordWebDavSyncSuccess(config: WebDavConfig, completedAt = new Date().toISOString()): string {
-  const timestamp = new Date(completedAt).toISOString();
-  const stored: StoredWebDavSyncSuccess = { target: webDavSyncTarget(config), completedAt: timestamp };
-  safeLocalStorageSet(WEB_DAV_LAST_SUCCESSFUL_SYNC_STORAGE_KEY, JSON.stringify(stored));
-  if (typeof window !== "undefined") window.dispatchEvent(new Event(WEB_DAV_SYNC_SUCCESS_EVENT));
-  return timestamp;
+  return recordSyncSuccess(WEB_DAV_TARGET_STATE_KEYS, webDavSyncTarget(config), completedAt);
 }
 
 export function normalizedWebDavAutoUploadInterval(value: unknown): number {
@@ -129,28 +130,64 @@ export function readWebDavAutoUploadConfig(): WebDavAutoUploadConfig {
   };
 }
 
+export function readWebDavLastUploadAt(config?: WebDavConfig | null): number | null {
+  const targetConfig = config ?? readWebDavAutoUploadConfig().webDavConfig;
+  if (!targetConfig) return null;
+  return readLastUploadAt(WEB_DAV_TARGET_STATE_KEYS, webDavSyncTarget(targetConfig));
+}
+
+export function writeWebDavLastUploadAt(targetOrTimestamp?: WebDavConfig | number | null, timestampOrNotify?: number | boolean, notify = true) {
+  let targetConfig: WebDavConfig | null = null;
+  let timestamp = Date.now();
+  let shouldNotify = notify;
+
+  if (typeof targetOrTimestamp === "number") {
+    timestamp = targetOrTimestamp;
+    shouldNotify = typeof timestampOrNotify === "boolean" ? timestampOrNotify : true;
+    targetConfig = readWebDavAutoUploadConfig().webDavConfig;
+  } else {
+    targetConfig = targetOrTimestamp ?? readWebDavAutoUploadConfig().webDavConfig;
+    if (typeof timestampOrNotify === "number") {
+      timestamp = timestampOrNotify;
+      shouldNotify = notify;
+    } else if (typeof timestampOrNotify === "boolean") {
+      shouldNotify = timestampOrNotify;
+    }
+  }
+
+  if (!targetConfig) return;
+  writeLastUploadAt(WEB_DAV_TARGET_STATE_KEYS, webDavSyncTarget(targetConfig), timestamp, shouldNotify);
+}
+
+export function clearWebDavLastUploadAt(configOrNotify?: WebDavConfig | boolean | null, notify = false) {
+  let targetConfig: WebDavConfig | null = null;
+  let shouldNotify = notify;
+
+  if (typeof configOrNotify === "boolean") {
+    shouldNotify = configOrNotify;
+  } else if (configOrNotify) {
+    targetConfig = configOrNotify;
+  }
+
+  clearLastUploadAt(WEB_DAV_TARGET_STATE_KEYS, targetConfig ? webDavSyncTarget(targetConfig) : null, shouldNotify);
+}
+
 export function writeWebDavAutoUploadFields(config: WebDavConfig, autoUpload: { enabled: boolean; intervalMinutes: unknown }) {
-  safeLocalStorageSet("dbx-webdav-endpoint", config.endpoint.trim());
+  const nextEndpoint = config.endpoint.trim();
+  const nextRemotePath = config.remotePath?.trim() || DEFAULT_WEB_DAV_REMOTE_PATH;
+
+  safeLocalStorageSet("dbx-webdav-endpoint", nextEndpoint);
   safeLocalStorageSet("dbx-webdav-username", config.username?.trim() || "");
   safeLocalStorageSet("dbx-webdav-user-agent", config.userAgent?.trim() || "");
-  safeLocalStorageSet("dbx-webdav-remote-path", config.remotePath?.trim() || DEFAULT_WEB_DAV_REMOTE_PATH);
+  safeLocalStorageSet("dbx-webdav-remote-path", nextRemotePath);
   safeLocalStorageSet("dbx-webdav-auto-upload-enabled", String(autoUpload.enabled));
   safeLocalStorageSet("dbx-webdav-auto-upload-interval-minutes", String(normalizedWebDavAutoUploadInterval(autoUpload.intervalMinutes)));
 }
 
 export function readWebDavBackupSelection(): SyncSelection | undefined {
-  const serialized = safeLocalStorageGet(WEB_DAV_BACKUP_SELECTION_STORAGE_KEY);
-  if (!serialized) return undefined;
-  try {
-    const selection = JSON.parse(serialized) as SyncSelection;
-    if (typeof selection !== "object" || selection === null || typeof selection.includeSecrets !== "boolean") return undefined;
-    return selection;
-  } catch {
-    return undefined;
-  }
+  return readBackupSelection(WEB_DAV_TARGET_STATE_KEYS);
 }
 
 export function writeWebDavBackupSelection(selection: SyncSelection) {
-  safeLocalStorageSet(WEB_DAV_BACKUP_SELECTION_STORAGE_KEY, JSON.stringify(selection));
-  if (typeof window !== "undefined") window.dispatchEvent(new Event("dbx:webdav-auto-upload-config-changed"));
+  writeBackupSelection(WEB_DAV_TARGET_STATE_KEYS, selection);
 }

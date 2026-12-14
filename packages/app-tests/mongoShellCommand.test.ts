@@ -363,6 +363,34 @@ test("parseMongoFindCommand rewrites epoch-millisecond and numeric BSON construc
   });
 });
 
+test("parseMongoCommand accepts the mongosh Int32, Long, Double and Decimal128 constructors", () => {
+  const insert = parseMongoCommand('db.getCollection("issue_demo").insert({\n    name: "demo",\n    coins: Int32("15000"),\n    amount: Decimal128("100")\n});');
+  assert.equal(insert?.command.kind, "insert");
+  assert.deepEqual(JSON.parse((insert!.command as { docsJson: string }).docsJson), {
+    name: "demo",
+    coins: { $numberInt: "15000" },
+    amount: { $numberDecimal: "100" },
+  });
+
+  const command = parseMongoFindCommand('db.orders.find({a: Int32(3), b: new Int32(-4), c: Long("9223372036854775807"), d: Long(5), e: Double(1.5), f: Double("2"), g: Decimal128("12.34")})');
+  assert.ok(command);
+  assert.deepEqual(JSON.parse(command.filter), {
+    a: { $numberInt: "3" },
+    b: { $numberInt: "-4" },
+    c: { $numberLong: "9223372036854775807" },
+    d: { $numberLong: "5" },
+    e: { $numberDouble: "1.5" },
+    f: { $numberDouble: "2" },
+    g: { $numberDecimal: "12.34" },
+  });
+
+  for (const source of ["db.orders.find({a: Int32(2147483648)})", 'db.orders.find({a: Long("x")})', 'db.orders.find({a: Double("abc")})', "db.orders.find({a: Decimal128()})", "db.orders.find({a: myLong(1)})"]) {
+    assert.equal(parseMongoFindCommand(source), null, source);
+  }
+  assert.match(describeMongoCommandParseFailure("db.orders.find({a: myLong(1)})"), /Unsupported value myLong\(\.\.\.\)/);
+  assert.match(describeMongoCommandParseFailure("db.orders.find({a: Foo(1)})"), /Int32, Long, Double, Decimal128/);
+});
+
 test("parseMongoFindCommand rejects out-of-range integer constructor arguments", () => {
   assert.equal(parseMongoFindCommand("db.orders.find({a: NumberLong(9223372036854775808)})"), null);
   assert.equal(parseMongoFindCommand("db.orders.find({a: NumberLong(-9223372036854775809)})"), null);
@@ -415,6 +443,21 @@ test("parseMongoCommand rejects malformed db.getSiblingDB() with a specific reas
   ] as const) {
     assert.equal(parseMongoCommand(source), null, source);
     assert.match(describeMongoCommandParseFailure(source), expected, source);
+  }
+});
+
+test("insert accepts multiline backtick strings as document data", () => {
+  const command = parseMongoWriteCommand('db.issue_demo.insert({text: `line1\r\nline2) // "ObjectId()" \\`tick\\` \\${name}`});');
+  assert.ok(command?.kind === "insert");
+  assert.deepEqual(JSON.parse(command.docsJson), { text: 'line1\nline2) // "ObjectId()" `tick` ${name}' });
+  assert.equal(parseMongoWriteCommand('db.issue_demo.insert({text: `value ${name}`})'), null);
+});
+
+test("reads the method arguments after the quoted collection name", () => {
+  for (const source of ['db.getCollection("audit.count(").count({active: true})', 'db["audit.count("].count({active: true})']) {
+    const command = parseMongoCountDocumentsCommand(source);
+    assert.equal(command?.collection, "audit.count(");
+    assert.deepEqual(JSON.parse(command.filter), { active: true });
   }
 });
 
@@ -920,6 +963,15 @@ test("normalizeRustMongoCommand passes a replace command through unchanged", () 
     filter: '{"a":1}',
     replacement: '{"b":2}',
   });
+});
+
+test("preserves strict JSON number spellings and still normalizes mixed shell batches", () => {
+  const batch = '[{"id":9007199254740993,"text":"ObjectId() // data"}]';
+  assert.equal(normalizeJsonArgument(batch), batch);
+  const mixed = normalizeJsonArgument('[{"id":NumberLong("9007199254740993")}, {id: 2},]');
+  assert.ok(mixed);
+  assert.deepEqual(JSON.parse(mixed), [{ id: { $numberLong: "9007199254740993" } }, { id: 2 }]);
+  assert.equal(normalizeJsonArgument('[{"id":}]'), null);
 });
 
 test("parseMongoWriteCommand unwraps EJSON.deserialize values", () => {

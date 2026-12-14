@@ -1,4 +1,4 @@
-import type { TransferContent, TransferMode, TransferOwnershipPolicy, TransferOwnershipPreview, TransferRequest } from "@/lib/backend/api";
+import type { TransferContent, TransferMode, TransferOwnershipPolicy, TransferOwnershipPreview, TransferRequest, OraclePackageTransferRequest } from "@/lib/backend/api";
 import type { ConnectionConfig, DatabaseType } from "@/types/database";
 import { productionContextForDatabase } from "@/lib/database/productionSafety";
 import { useProductionSafetyStore } from "@/stores/productionSafetyStore";
@@ -17,9 +17,26 @@ export function transferStrategyOptions(strategy: TransferStrategy): Pick<Transf
 }
 
 const REBUILD_TARGET_TYPES = new Set<DatabaseType>(["mysql", "postgres", "sqlserver", "kingbase", "gaussdb", "opengauss", "kwdb", "goldendb", "sqlite", "duckdb", "cloudflare-d1"]);
+const MYSQL_FOREIGN_KEY_CHECKS_TRANSFER_PROFILES = new Set(["mysql", "mariadb", "tidb", "oceanbase", "tdsql", "polardb", "greatsql", "custom_mysql"]);
 
 export function supportsTransferUpsert(targetType: DatabaseType | undefined): boolean {
   return targetType !== "db2" && targetType !== "iris" && targetType !== "xugu";
+}
+
+/** Whether the target connection supports session-scoped foreign key check disabling during transfer. */
+export function supportsTransferTargetForeignKeyChecks(config: ConnectionConfig | undefined): boolean {
+  if (!config) return false;
+  if (config.db_type === "mysql") {
+    const profile = config.driver_profile?.trim().toLowerCase() ?? "";
+    const profileSupported = !profile || MYSQL_FOREIGN_KEY_CHECKS_TRANSFER_PROFILES.has(profile);
+    const statelessTunnel = config.transport_layers?.some((layer) => layer.enabled !== false && layer.type === "http_tunnel" && (layer.protocol === "navicat_mysql" || layer.protocol === "sqlyog_mysql")) ?? false;
+    return profileSupported && !statelessTunnel;
+  }
+  if (config.db_type === "sqlite") {
+    const remoteWorker = config.transport_layers?.some((layer) => layer.enabled !== false) ?? false;
+    return !remoteWorker;
+  }
+  return false;
 }
 
 export function rebuildUnavailableReason(content: TransferContent, targetType: DatabaseType | undefined): "dataOnly" | "unsupported" | undefined {
@@ -29,12 +46,20 @@ export function rebuildUnavailableReason(content: TransferContent, targetType: D
 
 /** Snapshot the complete selection before any asynchronous preview or confirmation. */
 function freezeTransferRequest(request: TransferRequest): TransferRequest {
+  const oraclePackages: OraclePackageTransferRequest | undefined = request.oraclePackages && JSON.parse(JSON.stringify(request.oraclePackages));
+  const freezePackage = (value: unknown): void => {
+    if (!value || typeof value !== "object") return;
+    for (const child of Object.values(value)) freezePackage(child);
+    Object.freeze(value);
+  };
+  freezePackage(oraclePackages);
   const snapshot = {
     ...request,
     ...transferStrategyOptions(resolveTransferStrategy(request)),
     tables: [...request.tables],
     objects: request.objects.map((selection) => ({ ...selection, names: [...selection.names] })),
     dropTargetConfirmed: false,
+    ...(oraclePackages ? { oraclePackages } : {}),
   };
   Object.freeze(snapshot.tables);
   for (const selection of snapshot.objects) {
@@ -70,11 +95,16 @@ export function hasTransferSqlPreview(preview: TransferOwnershipPreview): boolea
   return Boolean(preview.rebuild || preview.structure);
 }
 
+export interface TransferPackageConfirmation {
+  objects: TransferRequest["objects"];
+  oraclePackages: OraclePackageTransferRequest;
+}
+
 interface TransferSubmissionOptions {
   ensureWritable?: (request: TransferRequest) => Promise<boolean>;
   preview: (request: TransferRequest) => Promise<TransferOwnershipPreview>;
   confirmOwnership: (preview: TransferOwnershipPreview) => Promise<TransferOwnershipPolicy | null>;
-  confirm: (request: TransferRequest, preview: TransferOwnershipPreview) => Promise<boolean>;
+  confirm: (request: TransferRequest, preview: TransferOwnershipPreview) => Promise<boolean | TransferPackageConfirmation>;
   execute: (request: TransferRequest) => void;
 }
 
@@ -106,7 +136,23 @@ export function createTransferSubmission(options: TransferSubmissionOptions) {
         // A structure-only transfer changes the target schema; never fall back to the plain
         // start confirmation when the backend did not say what it is going to run.
         if (request.content === "structureOnly" && !preview.structure) throw new Error(TRANSFER_STRUCTURE_PREVIEW_UNAVAILABLE);
-        if (!(await options.confirm(request, preview)) || !isCurrent()) return false;
+        const decision = await options.confirm(request, preview);
+        if (!decision || !isCurrent()) return false;
+        if (typeof decision !== "boolean") {
+          const isPackage = (selection: TransferRequest["objects"][number]) => selection.objectType === "PACKAGE" || selection.objectType === "PACKAGE_BODY";
+          const original = request.objects.filter(isPackage);
+          const names = new Set(original.flatMap((selection) => selection.names));
+          const other = (objects: TransferRequest["objects"]) => objects.filter((selection) => !isPackage(selection)).map((selection) => [selection.objectType, selection.names]);
+          if (
+            original.length === 0 ||
+            JSON.stringify(other(request.objects)) !== JSON.stringify(other(decision.objects)) ||
+            decision.objects.filter(isPackage).some((selection) => selection.names.some((name) => !names.has(name))) ||
+            original.some((selection) => selection.names.some((name) => !decision.objects.some((next) => next.objectType === selection.objectType && next.names.includes(name))))
+          ) {
+            throw new Error("TRANSFER_PACKAGE_REVIEW_SCOPE_CHANGED");
+          }
+          request = freezeTransferRequest({ ...request, objects: decision.objects, oraclePackages: decision.oraclePackages });
+        }
         options.execute(Object.freeze({ ...request, dropTargetConfirmed: request.dropTargetBeforeCreate }));
         return true;
       } catch (error) {

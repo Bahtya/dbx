@@ -48,7 +48,8 @@ pub fn qualified_table_name(database_type: Option<DatabaseType>, schema: Option<
         }
         return table_name;
     }
-    let supports_qualifier = database_type.is_some_and(is_schema_aware)
+    let supports_qualifier = (database_type.is_some_and(is_schema_aware)
+        && database_type != Some(DatabaseType::Gbase8s))
         || matches!(
             database_type,
             Some(DatabaseType::Mysql | DatabaseType::Goldendb | DatabaseType::StarRocks | DatabaseType::Doris)
@@ -165,7 +166,10 @@ pub fn uses_backtick_identifier_quoting(database_type: Option<DatabaseType>) -> 
 }
 
 pub fn quote_table_identifier(database_type: Option<DatabaseType>, name: &str) -> String {
-    if matches!(database_type, Some(DatabaseType::Gaussdb | DatabaseType::OpenGauss))
+    // A name that already is a delimited identifier must not be wrapped again:
+    // `"neptune"` became `"""neptune"""` and PostgreSQL rejected the statement with
+    // a syntax error (#14194).
+    if matches!(database_type, Some(DatabaseType::Gaussdb | DatabaseType::OpenGauss | DatabaseType::Postgres))
         && is_explicitly_quoted_identifier(name)
     {
         return name.to_string();
@@ -189,7 +193,7 @@ pub fn quote_table_identifier(database_type: Option<DatabaseType>, name: &str) -
         Some(db_type) if uses_backtick_identifier_quoting(Some(db_type)) => {
             format!("`{}`", name.replace('`', "``"))
         }
-        Some(DatabaseType::Informix) if is_simple_informix_identifier(name) => name.to_string(),
+        Some(DatabaseType::Informix | DatabaseType::Gbase8s) if is_simple_informix_identifier(name) => name.to_string(),
         // SUNDB folds unquoted identifiers to uppercase (its JDBC driver reports
         // storesUpperCaseIdentifiers=true / supportsMixedCaseIdentifiers=false), so
         // `select * from rs_salest_budget` resolves to RS_SALEST_BUDGET. Quoting the
@@ -244,7 +248,7 @@ fn is_explicitly_quoted_identifier(name: &str) -> bool {
             || (name.starts_with('[') && name.ends_with(']')))
 }
 
-fn is_simple_lower_identifier(name: &str) -> bool {
+pub fn is_simple_lower_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -253,7 +257,7 @@ fn is_simple_lower_identifier(name: &str) -> bool {
         && chars.all(|ch| ch == '_' || ch == '$' || ch.is_ascii_lowercase() || ch.is_ascii_digit())
 }
 
-fn is_postgres_reserved_identifier(name: &str) -> bool {
+pub fn is_postgres_reserved_identifier(name: &str) -> bool {
     matches!(
         name,
         "all"
@@ -439,11 +443,105 @@ pub fn normalize_where_input(where_input: Option<&str>) -> String {
     let trimmed = where_input.unwrap_or("").trim().trim_end_matches(';').trim();
     let mut chars = trimmed.chars();
     let prefix = chars.by_ref().take(5).collect::<String>();
-    if prefix.eq_ignore_ascii_case("where") {
-        chars.as_str().trim().to_string()
-    } else {
-        trimmed.to_string()
+    let predicate = if prefix.eq_ignore_ascii_case("where") { chars.as_str().trim() } else { trimmed };
+    strip_enclosing_parentheses(predicate).to_string()
+}
+
+/// A predicate arrives either typed by the user or read back out of a statement an
+/// earlier build produced. Built statements already carry the builder's own
+/// `WHERE ( ... )` wrapper, so feeding that text back in used to nest a second layer
+/// (`WHERE (( ... ))`) — visible in the data grid footer and in copied SQL (#16555).
+/// Parentheses that enclose the whole predicate mean nothing to the engine, so every
+/// redundant layer is dropped here. The predicate comes back bare: callers that want
+/// the `WHERE ( ... )` wrapper add it themselves, and a caller that combines the
+/// predicate with other conditions must group it first, since `AND` binds tighter
+/// than `OR`.
+fn strip_enclosing_parentheses(predicate: &str) -> &str {
+    let mut current = predicate;
+    while let Some(inner) = enclosing_parentheses_inner(current) {
+        current = inner;
     }
+    current
+}
+
+/// Returns the text inside a single parenthesis group that spans `text` entirely.
+/// Quoted literals, quoted identifiers, and comments are skipped so that their
+/// parentheses never affect the balance; anything else (an unbalanced group, a
+/// group followed by more predicate, an empty group) is left untouched.
+fn enclosing_parentheses_inner(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'(') || bytes.last() != Some(&b')') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            quote @ (b'\'' | b'"' | b'`') => index = skip_quoted(bytes, index, quote),
+            b'[' => index = skip_bracketed_identifier(bytes, index),
+            b'-' if bytes.get(index + 1) == Some(&b'-') => {
+                index = bytes[index..]
+                    .iter()
+                    .position(|byte| *byte == b'\n')
+                    .map_or(bytes.len(), |offset| index + offset + 1);
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index = bytes[index + 2..]
+                    .windows(2)
+                    .position(|pair| pair == b"*/")
+                    .map_or(bytes.len(), |offset| index + offset + 4);
+            }
+            b'(' => {
+                depth += 1;
+                index += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return (index + 1 == bytes.len())
+                        .then(|| text[1..bytes.len() - 1].trim())
+                        .filter(|inner| !inner.is_empty());
+                }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// `''`, `""`, and ` `` ` escape a quote inside its own literal; MySQL's backslash
+/// escaping is deliberately ignored because under PostgreSQL semantics a literal
+/// that merely ends in `\` would otherwise swallow its real closing quote.
+fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut index = start + 1;
+    while index < bytes.len() {
+        if bytes[index] == quote {
+            if bytes.get(index + 1) == Some(&quote) {
+                index += 2;
+                continue;
+            }
+            return index + 1;
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+/// SQL Server brackets are identifier quotes, not grouping parentheses.
+fn skip_bracketed_identifier(bytes: &[u8], start: usize) -> usize {
+    let mut index = start + 1;
+    while index < bytes.len() {
+        if bytes[index] == b']' {
+            if bytes.get(index + 1) == Some(&b']') {
+                index += 2;
+                continue;
+            }
+            return index + 1;
+        }
+        index += 1;
+    }
+    bytes.len()
 }
 
 pub fn quote_transfer_identifier(name: &str, database_type: &DatabaseType) -> String {
@@ -458,6 +556,9 @@ pub fn quote_transfer_identifier(name: &str, database_type: &DatabaseType) -> St
         | DatabaseType::Argo
         | DatabaseType::Transwarp
         | DatabaseType::Spark
+        // TDengine treats double quotes as string literals; its identifiers take
+        // backticks, so export/transfer SQL must not fall into the ANSI arm (#14540).
+        | DatabaseType::Tdengine
         | DatabaseType::Questdb => format!("`{}`", name.replace('`', "``")),
         DatabaseType::SqlServer => format!("[{}]", name.replace(']', "]]")),
         _ => format!("\"{}\"", name.replace('\"', "\"\"")),
@@ -511,5 +612,27 @@ pub fn qualified_transfer_table(
         table
     } else {
         format!("{}.{}", quote_transfer_identifier(schema, database_type), table)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keeps_an_already_quoted_postgres_identifier_intact() {
+        // #14194: wrapping `"neptune"` again produced `"""neptune"""`, which
+        // PostgreSQL rejected with a syntax error.
+        assert_eq!(quote_table_identifier(Some(DatabaseType::Postgres), "\"neptune\""), "\"neptune\"");
+        assert_eq!(quote_table_identifier(Some(DatabaseType::Postgres), "neptune"), "\"neptune\"");
+        assert_eq!(
+            qualified_table_name(Some(DatabaseType::Postgres), Some("\"neptune\""), "\"cron_job\""),
+            "\"neptune\".\"cron_job\""
+        );
+    }
+
+    #[test]
+    fn still_escapes_a_quote_inside_a_plain_postgres_name() {
+        assert_eq!(quote_table_identifier(Some(DatabaseType::Postgres), "we\"ird"), "\"we\"\"ird\"");
     }
 }

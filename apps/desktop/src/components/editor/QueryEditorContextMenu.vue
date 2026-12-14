@@ -14,6 +14,7 @@ import {
   Columns3,
   Download,
   Eye,
+  FastForward,
   FileCode,
   FoldVertical,
   GitBranch,
@@ -32,7 +33,11 @@ import {
   TextSelect,
   Trash2,
   UnfoldVertical,
+  Undo2,
+  Redo2,
   WandSparkles,
+  FileDiff,
+  ListPlus,
 } from "@lucide/vue";
 import CustomContextMenu, { type ContextMenuItem } from "@/components/ui/CustomContextMenu.vue";
 import { canFormatSqlForDatabaseType } from "@/lib/sql/sqlFormatter";
@@ -50,16 +55,27 @@ export interface QueryEditorContextMenuState {
   databaseType: QueryEditorProps["databaseType"];
   selectedSql: string;
   executableSql: string;
+  hasExecutionSelection?: boolean;
   previewContextSql: string;
   contextObjectTarget: SqlObjectNavigationTarget | null;
+  canImportTableData?: boolean;
   shortcuts: ShortcutSettings;
   expandSelectStar: (() => void) | undefined;
   canExplain?: boolean;
   hasContent?: boolean;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  canDebugPlSql?: boolean;
+  showExecuteScriptFromHere?: boolean;
+  canExecuteScriptFromHere?: boolean;
 }
 
 export interface QueryEditorContextMenuActions {
+  debugPlSqlFromContextMenu?: () => void;
   executeFromContextMenu: () => void;
+  executeAllFromContextMenu?: () => void;
+  executeAllWithoutClientTimeout?: () => void;
+  executeScriptFromContextPosition?: () => void;
   executeInNewResultTabFromContextMenu: () => void;
   explainFromContextMenu?: () => void;
   requestPreviewChanges: (sql?: string) => void;
@@ -76,18 +92,23 @@ export interface QueryEditorContextMenuActions {
   convertSelectedSqlCase: (mode: SqlSelectionCaseMode) => void;
   convertSelectedNamingStyle: () => void;
   openDelimitedListDialog: () => void;
+  openSnippetQuickAddDialog: () => void;
   addNextSelectionOccurrenceFromContextMenu: () => void;
   selectAllSelectionOccurrencesFromContextMenu: () => void;
   openFindReplaceFromContextMenu: () => void;
   deleteEmptyLines: () => void;
   selectCurrentStatementFromContextMenu: () => void;
+  copyCurrentStatementFromContextMenu: () => void;
   selectAllSqlFromContextMenu: () => void;
   emitContextObjectAction: (action: QueryContextObjectAction) => void;
   openCodeSnapshot: () => void;
+  openClipboardCompare: () => void;
   sendSelectionToAi: () => void;
   toggleFoldFromContextMenu?: () => void;
   foldAllFromContextMenu?: () => void;
   unfoldAllFromContextMenu?: () => void;
+  undoFromContextMenu?: () => void;
+  redoFromContextMenu?: () => void;
 }
 
 const props = defineProps<{ getState: () => QueryEditorContextMenuState; actions: QueryEditorContextMenuActions }>();
@@ -123,6 +144,14 @@ function contextObjectMenuItem(action: QueryContextObjectAction, target: SqlObje
         disabled,
         icon: PencilRuler,
       };
+    case "import-data":
+      return {
+        sidebarActionId: `editor.object.${action}`,
+        label: t("contextMenu.importData"),
+        action: () => props.actions.emitContextObjectAction(action),
+        disabled: disabled || (target?.type != null && target.type !== "table"),
+        icon: Download,
+      };
     case "edit-view":
       return {
         sidebarActionId: `editor.object.${action}`,
@@ -156,7 +185,8 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
   const shortcuts = normalizeShortcutSettings(state.shortcuts);
   const canCopySelectedSql = state.selectedSql.length > 0;
   const canExecuteContextSql = state.executableSql.trim().length > 0;
-  const executeContextMenuLabel = t(state.selectedSql.trim().length > 0 ? "editor.contextMenu.executeSelection" : "editor.contextMenu.executeCurrent");
+  const executeContextMenuLabel = t((state.hasExecutionSelection ?? state.selectedSql.trim().length > 0) ? "editor.contextMenu.executeSelection" : "editor.contextMenu.executeCurrent");
+  const canImportTableData = Boolean(state.canImportTableData && !state.readOnly && !state.hideExecutionControls && state.contextObjectTarget?.name && (state.contextObjectTarget.type == null || state.contextObjectTarget.type === "table"));
   // The menu closes before running its action, so retain this right-click's
   // resolved target instead of reading state after the close handler runs.
   const expandSelectStar = state.expandSelectStar;
@@ -172,6 +202,33 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
             icon: Play,
             shortcut: shortcuts.executeSql,
           },
+          ...(state.showExecuteScriptFromHere && actions.executeScriptFromContextPosition
+            ? [{ sidebarActionId: "editor.contextMenu.executeScriptFromHere", label: t("editor.contextMenu.executeScriptFromHere"), action: actions.executeScriptFromContextPosition, disabled: !state.canExecuteScriptFromHere, icon: FastForward }]
+            : []),
+          ...(actions.executeAllFromContextMenu
+            ? [
+                {
+                  sidebarActionId: "toolbar.executeAllSql",
+                  label: t("toolbar.executeAllSql"),
+                  action: actions.executeAllFromContextMenu,
+                  disabled: !canExecuteContextSql,
+                  icon: FastForward,
+                  shortcut: shortcuts.executeAllSql,
+                },
+              ]
+            : []),
+          ...(actions.executeAllWithoutClientTimeout
+            ? [
+                {
+                  sidebarActionId: "toolbar.executeAllSqlNoTimeout",
+                  label: t("editor.contextMenu.executeAllWithoutTimeout"),
+                  action: actions.executeAllWithoutClientTimeout,
+                  disabled: !canExecuteContextSql,
+                  icon: FastForward,
+                },
+              ]
+            : []),
+          ...(state.canDebugPlSql && actions.debugPlSqlFromContextMenu ? [{ sidebarActionId: "plDebug.start.title", label: t("plDebug.start.title"), action: actions.debugPlSqlFromContextMenu, icon: Play }] : []),
           {
             sidebarActionId: "settings.shortcutExecuteSqlInNewResultTab",
             label: t("settings.shortcutExecuteSqlInNewResultTab"),
@@ -207,7 +264,7 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
             ],
           },
         ]),
-    ...queryContextObjectActions(state.contextObjectTarget?.type).map((action) => contextObjectMenuItem(action, state.contextObjectTarget)),
+    ...queryContextObjectActions(state.contextObjectTarget?.type, { canImportData: canImportTableData }).map((action) => contextObjectMenuItem(action, state.contextObjectTarget)),
     {
       sidebarActionId: "editor.contextMenu.expandSelectStar",
       label: t("editor.contextMenu.expandSelectStar"),
@@ -277,6 +334,22 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       ],
     },
     {
+      sidebarActionId: "editor.contextMenu.undo",
+      label: t("settings.shortcutUndo"),
+      action: () => actions.undoFromContextMenu?.(),
+      disabled: !state.canUndo,
+      icon: Undo2,
+      shortcut: shortcuts.undo,
+    },
+    {
+      sidebarActionId: "editor.contextMenu.redo",
+      label: t("settings.shortcutRedo"),
+      action: () => actions.redoFromContextMenu?.(),
+      disabled: !state.canRedo,
+      icon: Redo2,
+      shortcut: shortcuts.redo,
+    },
+    {
       sidebarActionId: "editor.contextMenu.copySelection",
       label: t("editor.contextMenu.copySelection"),
       action: actions.copySelectedSqlFromContextMenu,
@@ -321,6 +394,13 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       action: actions.pasteClipboardSqlRestoringSource,
       disabled: state.readOnly,
       icon: WandSparkles,
+    },
+    {
+      sidebarActionId: "editor.contextMenu.compareWithClipboard",
+      label: t("editor.contextMenu.compareWithClipboard"),
+      action: actions.openClipboardCompare,
+      disabled: !state.hasContent,
+      icon: FileDiff,
     },
     {
       sidebarActionId: "editor.contextMenu.sendToAi",
@@ -370,6 +450,16 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       action: actions.openDelimitedListDialog,
       disabled: state.readOnly || !canCopySelectedSql,
       icon: List,
+      shortcut: shortcuts.convertSelectionToDelimited,
+    },
+    {
+      sidebarActionId: "editor.contextMenu.addSnippet",
+      // Saves editor content as a snippet (settings persist immediately); the
+      // selection, if any, only prefills the body — no editor text is touched,
+      // so it stays available in read-only editors too.
+      label: t("editor.contextMenu.addSnippet"),
+      action: actions.openSnippetQuickAddDialog,
+      icon: ListPlus,
     },
     {
       sidebarActionId: "editor.contextMenu.addNextSelectionOccurrence",
@@ -391,6 +481,12 @@ const contextMenuItems = computed<ContextMenuItem[]>(() => {
       action: actions.selectCurrentStatementFromContextMenu,
       icon: TextSelect,
       shortcut: shortcuts.selectCurrentStatement,
+    },
+    {
+      sidebarActionId: "editor.contextMenu.copyCurrentStatement",
+      label: t("editor.contextMenu.copyCurrentStatement"),
+      action: actions.copyCurrentStatementFromContextMenu,
+      icon: Copy,
     },
     { label: "", separator: true },
     {

@@ -3,10 +3,16 @@ pub use dbx_drivers::query_messages;
 pub mod document_ops;
 pub mod hbase_ops;
 pub mod mongo_ops;
+pub mod mysql_data_charset_policy;
+#[cfg(test)]
+mod mysql_data_charset_tests;
 pub mod object_cache;
+pub mod oracle_datapump;
+pub mod pl_debug;
 pub mod plugin_data;
 pub mod plugin_plan;
 pub mod query_cancel;
+pub mod read_only_gate;
 pub mod redis_ops;
 pub mod snapshot_export;
 mod sqlserver_agent_batch;
@@ -30,6 +36,7 @@ use sqlparser::dialect::{GenericDialect, MsSqlDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -44,14 +51,14 @@ use crate::query_execution_sql::{is_oracle_proven_read_only_statement, is_write_
 use crate::sql::{split_sql_batches, split_sql_statements, starts_with_executable_sql_keyword_for_database};
 use crate::sql_dialect::{quote_iris_identifier, resolve_for_db, CAP_TRANSACTIONAL_DDL};
 use crate::sql_risk::{classify_sql_risk_for_database, SqlRisk};
+use dbx_types::models::observability::{cap_observation_text, KIND_QUERY_FINISHED, KIND_QUERY_STARTED};
 
 pub const AGENT_PROTOCOL_MAX_ROWS: usize = i32::MAX as usize;
 pub const METADATA_POOL_BUSY_ERROR: &str = "DBX metadata pool is busy; please retry";
 pub const MANUAL_TRANSACTION_IDLE_TIMEOUT_SECS: u64 = 300;
 pub const MANUAL_TRANSACTION_SESSION_NOT_FOUND_ERROR: &str =
     "Transaction session not found or expired; it may have been auto-rolled back due to inactivity";
-pub const MANUAL_TRANSACTION_IDLE_ROLLBACK_ERROR: &str =
-    "Transaction was auto-rolled back due to 5 minutes of inactivity";
+pub const MANUAL_TRANSACTION_IDLE_ROLLBACK_ERROR: &str = "Transaction was auto-rolled back due to inactivity";
 
 pub fn is_manual_transaction_session_expired_error(error: &str) -> bool {
     error.starts_with(MANUAL_TRANSACTION_SESSION_NOT_FOUND_ERROR) || error == MANUAL_TRANSACTION_IDLE_ROLLBACK_ERROR
@@ -376,10 +383,11 @@ impl ExecuteMultiResult {
         }
     }
 
-    fn success_with_index(result: db::QueryResult, statement_index: usize) -> Self {
+    fn success_with_index(mut result: db::QueryResult, statement_index: usize) -> Self {
+        let large_value_cells = std::mem::take(&mut result.deferred_large_value_cells);
         Self {
             result,
-            large_value_cells: Vec::new(),
+            large_value_cells,
             execution_error: false,
             statement_index: Some(statement_index),
             error: None,
@@ -393,14 +401,32 @@ impl ExecuteMultiResult {
     }
 
     fn success_with_index_and_large_values(
+        result: db::QueryResult,
+        statement_index: usize,
+        large_value_cells: Vec<db::LargeValueCell>,
+        table_data_preview: bool,
+    ) -> Self {
+        Self::success_with_index_and_large_values_and_charset(
+            result,
+            statement_index,
+            large_value_cells,
+            table_data_preview,
+            None,
+        )
+    }
+
+    fn success_with_index_and_large_values_and_charset(
         mut result: db::QueryResult,
         statement_index: usize,
         mut large_value_cells: Vec<db::LargeValueCell>,
         table_data_preview: bool,
+        data_charset: Option<db::mysql::MySqlDataCharset>,
     ) -> Self {
+        large_value_cells =
+            merge_large_value_cells(large_value_cells, std::mem::take(&mut result.deferred_large_value_cells));
         let server_cells = if table_data_preview {
             remap_large_value_cells_around_server_markers(&result, &mut large_value_cells);
-            extract_server_large_value_markers(&mut result)
+            extract_server_large_value_markers_with_charset(&mut result, data_charset)
         } else {
             Vec::new()
         };
@@ -427,9 +453,23 @@ impl ExecuteMultiResult {
         Self::success_with_index_and_large_values(result, statement_index, Vec::new(), table_data_preview)
     }
 
-    fn success_with_optional_server_large_values(mut result: db::QueryResult, table_data_preview: bool) -> Self {
-        let large_value_cells =
-            if table_data_preview { extract_server_large_value_markers(&mut result) } else { Vec::new() };
+    fn success_with_optional_server_large_values(result: db::QueryResult, table_data_preview: bool) -> Self {
+        Self::success_with_optional_server_large_values_and_charset(result, table_data_preview, None)
+    }
+
+    fn success_with_optional_server_large_values_and_charset(
+        mut result: db::QueryResult,
+        table_data_preview: bool,
+        data_charset: Option<db::mysql::MySqlDataCharset>,
+    ) -> Self {
+        let mut deferred_cells = std::mem::take(&mut result.deferred_large_value_cells);
+        let large_value_cells = if table_data_preview {
+            remap_large_value_cells_around_server_markers(&result, &mut deferred_cells);
+            extract_server_large_value_markers_with_charset(&mut result, data_charset)
+        } else {
+            Vec::new()
+        };
+        let large_value_cells = merge_large_value_cells(large_value_cells, deferred_cells);
         Self {
             result,
             large_value_cells,
@@ -615,7 +655,15 @@ fn server_large_value_markers(result: &db::QueryResult) -> Vec<ServerLargeValueM
     markers
 }
 
+#[cfg(test)]
 fn extract_server_large_value_markers(result: &mut db::QueryResult) -> Vec<db::LargeValueCell> {
+    extract_server_large_value_markers_with_charset(result, None)
+}
+
+fn extract_server_large_value_markers_with_charset(
+    result: &mut db::QueryResult,
+    data_charset: Option<db::mysql::MySqlDataCharset>,
+) -> Vec<db::LargeValueCell> {
     let markers = server_large_value_markers(result);
     if markers.is_empty() {
         return Vec::new();
@@ -649,15 +697,41 @@ fn extract_server_large_value_markers(result: &mut db::QueryResult) -> Vec<db::L
                 .and_then(server_large_value_marker)
                 .map(|value| (value.kind, value.preview_size, value.original_bytes));
             let source_result_index = marker.result_index.saturating_sub(1);
-            if marker_value.is_some_and(|value| {
+            // The driver preserves this exact marker-adjacent text carrier.
+            // LEFT's extra character proves server truncation; never decode a
+            // prefix whose unreceived suffix may invalidate the whole value.
+            let pending_decode = data_charset.is_some()
+                && marker.preview_kind == Some(ServerLargeValuePreviewKind::Text)
+                && marker.source_type.is_none()
+                && marker_value.is_some_and(|value| {
+                    value.0 == ServerLargeValuePreviewKind::Text
+                        && row
+                            .get(source_result_index)
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|text| text.chars().count() > value.1)
+                });
+            let truncated = marker_value.is_some_and(|value| {
                 row.get_mut(source_result_index)
                     .is_some_and(|source| truncate_server_large_value_preview(source, value.0, value.1))
+            });
+            if pending_decode {
+                // An empty payload cannot accidentally masquerade as a decoded
+                // prefix. Consumers must materialize the marked cell to copy it.
+                row[source_result_index] = serde_json::Value::String(String::new());
+            } else if let Some(codec) = data_charset.filter(|_| {
+                marker.preview_kind == Some(ServerLargeValuePreviewKind::Text) && marker.source_type.is_none()
             }) {
+                if let Some(serde_json::Value::String(text)) = row.get_mut(source_result_index) {
+                    *text = codec.interpret_text(text);
+                }
+            }
+            if truncated {
                 large_value_cells.push(db::LargeValueCell {
                     row_index,
                     column_index: marker.source_index,
                     original_bytes: marker_value.and_then(|value| value.2).unwrap_or(SERVER_LARGE_VALUE_UNKNOWN_BYTES),
                     value_ref,
+                    pending_decode: pending_decode.then_some(true),
                 });
             }
         }
@@ -665,6 +739,13 @@ fn extract_server_large_value_markers(result: &mut db::QueryResult) -> Vec<db::L
 
     let removed: std::collections::HashSet<usize> = markers.iter().map(|marker| marker.result_index).collect();
     let retained_index = |index: usize| index - removed.iter().filter(|removed_index| **removed_index < index).count();
+    result.raw_key_cells.retain_mut(|cell| {
+        if removed.contains(&cell.column_index) {
+            return false;
+        }
+        cell.column_index = retained_index(cell.column_index);
+        true
+    });
     result.spatial_columns.retain_mut(|column| {
         if removed.contains(&column.column_index) {
             return false;
@@ -752,10 +833,11 @@ fn merge_large_value_cells(
 }
 
 impl From<db::QueryResult> for ExecuteMultiResult {
-    fn from(result: db::QueryResult) -> Self {
+    fn from(mut result: db::QueryResult) -> Self {
+        let large_value_cells = std::mem::take(&mut result.deferred_large_value_cells);
         Self {
             result,
-            large_value_cells: Vec::new(),
+            large_value_cells,
             execution_error: false,
             statement_index: None,
             error: None,
@@ -801,6 +883,9 @@ fn error_from_query_result(result: &db::QueryResult) -> Option<crate::backend_er
 /// Uses config_for_pool_key to correctly resolve configs when pool_key includes
 /// a database suffix (e.g., "prod:app" → config stored under "prod").
 pub async fn check_read_only_for_connection(state: &AppState, pool_key: &str, sql: &str) -> Result<(), String> {
+    if mysql_data_charset_policy::enabled_for_connection(state, pool_key).await? {
+        return mysql_data_charset_policy::check_sql(sql, pool_key);
+    }
     let connection = {
         let configs = state.configs.read().await;
         crate::connection::config_for_pool_key(pool_key, &configs)
@@ -821,6 +906,12 @@ pub async fn check_read_only_for_connection_multi(
     pool_key: &str,
     statements: &[impl AsRef<str>],
 ) -> Result<(), String> {
+    if mysql_data_charset_policy::enabled_for_connection(state, pool_key).await? {
+        for sql in statements {
+            mysql_data_charset_policy::check_sql(sql.as_ref(), pool_key)?;
+        }
+        return Ok(());
+    }
     let connection = {
         let configs = state.configs.read().await;
         crate::connection::config_for_pool_key(pool_key, &configs)
@@ -841,6 +932,11 @@ pub async fn check_read_only_for_connection_multi(
 /// This uses connection_id directly (not pool_key), so it is safe to call at command entry points
 /// before any pool key is constructed.
 pub async fn connection_readonly_name(state: &AppState, connection_id: &str) -> Option<String> {
+    // Invalid compatibility configuration also fails closed at this Option-only
+    // legacy action boundary; connection setup reports the validation details.
+    if mysql_data_charset_policy::enabled_for_connection(state, connection_id).await.unwrap_or(true) {
+        return Some(format!("{connection_id} (MySQL dataCharset read-only)"));
+    }
     let name = {
         let configs = state.configs.read().await;
         configs.get(connection_id).filter(|c| c.read_only).map(|c| c.name.clone())?
@@ -851,9 +947,29 @@ pub async fn connection_readonly_name(state: &AppState, connection_id: &str) -> 
     Some(name)
 }
 
+/// Shared by Desktop and Web; compatibility-readonly is never temporarily unlockable.
+pub async fn unlock_connection_writes_core(
+    state: &AppState,
+    connection_id: &str,
+    duration_secs: u64,
+) -> Result<u64, String> {
+    if !state.configs.read().await.contains_key(connection_id) {
+        return Err("Connection not found".into());
+    }
+    mysql_data_charset_policy::reject_operation(state, connection_id, mysql_data_charset_policy::READ_ONLY).await?;
+    state.write_unlock_windows.unlock(connection_id, duration_secs).await
+}
+
 async fn connection_is_mongodb(state: &AppState, connection_id: &str) -> bool {
     let configs = state.configs.read().await;
     configs.get(connection_id).is_some_and(|config| config.db_type == DatabaseType::MongoDb)
+}
+
+/// Idle window for a new manual transaction on `connection_id`.
+pub(crate) async fn manual_transaction_idle_timeout(state: &AppState, connection_id: &str) -> std::time::Duration {
+    let configs = state.configs.read().await;
+    let secs = configs.get(connection_id).map(ConnectionConfig::effective_manual_transaction_timeout_secs);
+    std::time::Duration::from_secs(secs.unwrap_or(MANUAL_TRANSACTION_IDLE_TIMEOUT_SECS))
 }
 
 async fn connection_database_type(state: &AppState, connection_id: &str) -> Option<DatabaseType> {
@@ -869,19 +985,32 @@ async fn connection_statement_split_database_type(state: &AppState, connection_i
 /// A generic JDBC connection to Oracle runs PL/SQL through the JDBC plugin, so its
 /// script is split with the Oracle rules. The plain `Jdbc` profile would cut every
 /// routine body at its first inner semicolon and replace the object with the fragment.
-fn statement_split_database_type(config: &ConnectionConfig) -> DatabaseType {
+/// A JDBC connection to SQL Server runs T-SQL through the JDBC plugin, so its script
+/// keeps top-level control-flow batches whole (#13514). Both mappings only change
+/// statement-splitting semantics; the connection's `db_type` still routes the query.
+pub fn statement_split_database_type(config: &ConnectionConfig) -> DatabaseType {
     if crate::schema::is_oracle_external_driver_config(config) {
         DatabaseType::Oracle
+    } else if crate::schema::is_sqlserver_external_driver_config(config) {
+        DatabaseType::SqlServer
+    } else if crate::schema::is_clickhouse_external_driver_config(config) {
+        DatabaseType::ClickHouse
+    } else if let Some(database_type) = crate::schema::jdbc_common_external_driver_database_type(config) {
+        database_type
     } else {
         config.db_type
     }
 }
 
-async fn connection_sql_compatibility_mode(
+pub(crate) async fn connection_sql_compatibility_mode(
     state: &AppState,
     pool_key: &str,
     db_type: Option<DatabaseType>,
 ) -> Option<String> {
+    if db_type == Some(DatabaseType::Kingbase) {
+        let Some(PoolKind::Agent(client)) = state.pool_handle(pool_key).await else { return None };
+        return client.compatibility_mode().map(str::to_owned);
+    }
     if db_type != Some(DatabaseType::OpenGauss) {
         return None;
     }
@@ -930,13 +1059,20 @@ async fn connection_database_type_for_pool_key(state: &AppState, pool_key: &str)
         .map(|(_, config)| config.db_type)
 }
 
+fn normalize_execution_schema(schema: Option<&str>) -> Option<&str> {
+    // Only treat `None` and legacy empty string `""` as absent; preserve
+    // explicit whitespace-only identifiers such as PostgreSQL `" "`.
+    schema.filter(|schema| !schema.is_empty())
+}
+
 fn schema_for_execution_context(db_type: Option<DatabaseType>, schema: Option<&str>) -> Option<&str> {
+    let schema = normalize_execution_schema(schema)?;
     // SQL Server has no session-level schema switch. Data-grid DML already uses
     // qualified names, while legacy jTDS can mis-handle schema as catalog.
     if matches!(db_type, Some(DatabaseType::Iris | DatabaseType::SqlServer)) {
         None
     } else {
-        schema
+        Some(schema)
     }
 }
 
@@ -1199,6 +1335,7 @@ pub enum QueryExecutionMode {
 
 #[derive(Clone, Debug, Default)]
 pub struct QueryExecutionOptions {
+    pub defer_lobs: bool,
     pub max_rows: Option<usize>,
     pub fetch_size: Option<usize>,
     pub page_size: Option<usize>,
@@ -1240,6 +1377,276 @@ pub struct QueryExecutionOptions {
     /// `false` keeps the historical cleanup that stops a leftover transaction
     /// from pinning the tab's read view (#9479).
     pub preserve_explicit_transaction: bool,
+    /// Oracle SQL editor only: fail a statement whose PL/SQL object was kept
+    /// INVALID. Imports and transfers leave this off, because forward references
+    /// legitimately stay invalid until their dependencies exist.
+    pub report_compilation_errors: bool,
+    /// Marks a statement DBX issues on its own (never SQL a user typed) whose DBMS_OUTPUT
+    /// nobody reads. The Oracle agent honours it for two shapes only:
+    /// - plain SELECT/WITH dictionary reads: no DBMS_OUTPUT capture, and the session's
+    ///   schema may be reused, which removes three of four round trips per metadata query
+    ///   on a high-latency link;
+    /// - routine definitions (CREATE [OR REPLACE] PROCEDURE/FUNCTION/PACKAGE [BODY]/
+    ///   TRIGGER/TYPE [BODY]): no DBMS_OUTPUT capture only; the schema is still switched
+    ///   and compilation errors are still read back on the same session.
+    ///
+    /// DML, other DDL and PL/SQL blocks always keep the full path even if this is set.
+    pub skip_server_output: bool,
+}
+
+/// How one statement's runtime is bounded.
+///
+/// The difference between "stop waiting" and "stop the server" is the whole
+/// point. Cancelling a read costs nothing. Cancelling a write leaves the caller
+/// unable to say whether the rows landed, so a retry duplicates data and no
+/// retry loses it. Cancelling a schema change makes the server roll it back
+/// while it still holds metadata locks, and any replica that already applied the
+/// same binlog event drifts out of sync — which is not self-healing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementTimeout {
+    /// Reads: give up and cancel the server statement.
+    Cancel(Duration),
+    /// Writes with an explicit limit: stop waiting, leave the server alone.
+    Detach(Duration),
+    /// Schema changes, and writes by default: no deadline at all.
+    Unlimited,
+}
+
+impl StatementTimeout {
+    /// Server-side budget. `Detach` returns `None` on purpose: not cancelling the
+    /// statement is exactly what `Detach` means.
+    pub fn server_budget(self) -> Option<Duration> {
+        match self {
+            Self::Cancel(after) => Some(after),
+            Self::Detach(_) | Self::Unlimited => None,
+        }
+    }
+
+    /// How long the client is willing to wait for a result.
+    pub fn client_wait(self) -> Option<Duration> {
+        match self {
+            Self::Cancel(after) | Self::Detach(after) => Some(after),
+            Self::Unlimited => None,
+        }
+    }
+
+    /// Whether the client may send a cancel to the server when the wait expires.
+    pub fn cancels_on_timeout(self) -> bool {
+        matches!(self, Self::Cancel(_))
+    }
+}
+
+/// What a statement is allowed to change. Drives the timeout decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementScope {
+    Read,
+    Write,
+    SchemaChange,
+}
+
+const SCHEMA_CHANGE_KEYWORDS: &[&str] = &[
+    "CREATE", "ALTER", "DROP", "TRUNCATE", "RENAME", "COMMENT", "GRANT", "REVOKE", "REINDEX", "VACUUM", "ANALYZE",
+    "ANALYSE", "OPTIMIZE", "REPAIR",
+];
+
+const WRITE_KEYWORDS: &[&str] =
+    &["INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "REPLACE", "COPY", "LOAD", "IMPORT", "CALL", "EXEC", "EXECUTE"];
+
+fn leading_statement_keyword(sql: &str) -> Option<String> {
+    let stripped = strip_sql_comments_and_literals(sql);
+    let trimmed = stripped.trim_start();
+    let end = trimmed.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(trimmed.len());
+    (end > 0).then(|| trimmed[..end].to_ascii_uppercase())
+}
+
+/// Classify one statement without parsing it where possible.
+///
+/// The keyword pass runs first on purpose: sqlparser cannot parse every vendor
+/// extension (`ALTER TABLE ... ADD PARTITION`, Oracle packages, ClickHouse DDL),
+/// and a statement it failed to parse must not silently fall back to the read
+/// deadline just because the AST was unavailable.
+pub fn statement_scope(sql: &str, db_type: Option<DatabaseType>) -> StatementScope {
+    if db_type == Some(DatabaseType::SqlServer) {
+        // GO batches may contain transaction control followed by DML or DDL.
+        // The risk classifier ranks transaction control above both.
+        let statements = split_sql_batches(sql)
+            .into_iter()
+            .flat_map(|batch| crate::sql::split_sql_statements_for_database(&batch, DatabaseType::SqlServer));
+        return highest_statement_scope(statements, db_type);
+    }
+    single_statement_scope(sql, db_type)
+}
+
+fn highest_statement_scope(
+    statements: impl IntoIterator<Item = String>,
+    db_type: Option<DatabaseType>,
+) -> StatementScope {
+    let mut scope = StatementScope::Read;
+    for sql in statements {
+        match single_statement_scope(&sql, db_type) {
+            StatementScope::SchemaChange => return StatementScope::SchemaChange,
+            StatementScope::Write => scope = StatementScope::Write,
+            StatementScope::Read => {}
+        }
+    }
+    scope
+}
+
+fn single_statement_scope(sql: &str, db_type: Option<DatabaseType>) -> StatementScope {
+    if let Some(keyword) = leading_statement_keyword(sql) {
+        if SCHEMA_CHANGE_KEYWORDS.contains(&keyword.as_str()) {
+            return StatementScope::SchemaChange;
+        }
+        if WRITE_KEYWORDS.contains(&keyword.as_str()) {
+            return StatementScope::Write;
+        }
+        if db_type == Some(DatabaseType::SqlServer) && keyword == "WAITFOR" && sqlserver_waitfor_is_read_only(sql) {
+            return StatementScope::Read;
+        }
+    }
+    match db_type.map(|db_type| classify_sql_risk_for_database(sql, db_type)) {
+        Some(Ok(SqlRisk::Ddl)) => StatementScope::SchemaChange,
+        Some(Ok(SqlRisk::Write | SqlRisk::Transaction)) => StatementScope::Write,
+        _ => StatementScope::Read,
+    }
+}
+
+// WAITFOR DELAY/TIME with a literal only waits. Other forms can consume
+// Service Broker messages or contain more SQL in the same batch.
+fn sqlserver_waitfor_is_read_only(sql: &str) -> bool {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+
+    let Ok(tokens) = Tokenizer::new(&MsSqlDialect {}, sql).tokenize() else {
+        return false;
+    };
+    let tokens = tokens.into_iter().filter(|token| !matches!(token, Token::Whitespace(_))).collect::<Vec<_>>();
+    let tokens = tokens.strip_suffix(&[Token::SemiColon]).unwrap_or(&tokens);
+    matches!(tokens, [Token::Word(waitfor), Token::Word(mode), Token::SingleQuotedString(_)]
+        if waitfor.quote_style.is_none() && waitfor.value.eq_ignore_ascii_case("WAITFOR")
+            && mode.quote_style.is_none()
+            && (mode.value.eq_ignore_ascii_case("DELAY") || mode.value.eq_ignore_ascii_case("TIME")))
+}
+
+/// True when `sql` is a schema change or a data write.
+pub fn statement_outlives_read_timeout_budget(sql: &str, db_type: Option<DatabaseType>) -> bool {
+    statement_scope(sql, db_type) != StatementScope::Read
+}
+
+/// Resolve how one statement is bounded.
+///
+/// `read_secs` and `write_secs` mirror the connection settings: `None` keeps the
+/// built-in read default and `Some(0)` means unlimited. Schema changes are always
+/// unlimited — there is no sensible default for "how long may a rebuild take", so
+/// the product does not offer one to get wrong.
+pub fn resolve_statement_timeout(
+    read_secs: Option<u64>,
+    write_secs: Option<u64>,
+    db_type: Option<DatabaseType>,
+    sql: &str,
+) -> StatementTimeout {
+    timeout_for_scope(statement_scope(sql, db_type), read_secs, write_secs)
+}
+
+fn timeout_for_scope(scope: StatementScope, read_secs: Option<u64>, write_secs: Option<u64>) -> StatementTimeout {
+    match scope {
+        StatementScope::SchemaChange => StatementTimeout::Unlimited,
+        StatementScope::Write => match write_secs {
+            Some(secs) if secs > 0 => StatementTimeout::Detach(Duration::from_secs(secs)),
+            _ => StatementTimeout::Unlimited,
+        },
+        StatementScope::Read => match resolve_query_timeout(read_secs) {
+            Some(after) => StatementTimeout::Cancel(after),
+            None => StatementTimeout::Unlimited,
+        },
+    }
+}
+
+/// Timeout decision for a statement about to run on `connection_id`, using the
+/// stored connection settings.
+pub async fn connection_statement_timeout(
+    state: &AppState,
+    connection_id: &str,
+    sql: &str,
+    read_override: Option<u64>,
+) -> StatementTimeout {
+    let (read_secs, write_secs, db_type) = {
+        let configs = state.configs.read().await;
+        match configs.get(connection_id) {
+            Some(config) => (
+                read_override.or(Some(config.effective_query_timeout_secs())),
+                config.effective_write_timeout_secs(),
+                Some(statement_split_database_type(config)),
+            ),
+            None => (read_override, None, None),
+        }
+    };
+    let scope = if db_type == Some(DatabaseType::SqlServer) {
+        statement_scope(sql, db_type)
+    } else {
+        highest_statement_scope(query_execution_plan(sql, db_type, false).statements, db_type)
+    };
+    timeout_for_scope(scope, read_secs, write_secs)
+}
+
+/// Run one statement on a background task so a `Detach` deadline can stop the
+/// client wait without touching the server statement.
+///
+/// Dropping the returned receiver does not abort the task and does not cancel the
+/// database call; the caller is expected to keep waiting only as long as
+/// [`StatementTimeout::client_wait`] allows.
+pub fn spawn_detached_statement<K: Send + 'static>(
+    state: Arc<AppState>,
+    connection_id: String,
+    database: String,
+    sql: String,
+    schema: Option<String>,
+    cancel_token: Option<CancellationToken>,
+    options: QueryExecutionOptions,
+    keep_alive: K,
+    messages: Option<query_messages::QueryMessagesCallback>,
+) -> tokio::sync::oneshot::Receiver<Result<db::QueryResult, QueryExecutionError>> {
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        // Keep the running-task registration alive until the server call really
+        // finishes, so the user can still cancel it after the deadline passes.
+        let _keep_alive = keep_alive;
+        // The message sink is task-local, so the scope has to be entered inside
+        // the detached task rather than around the caller's wait.
+        let result = query_messages::with_query_messages(
+            messages,
+            execute_sql_statement_with_options_typed(
+                &state,
+                &connection_id,
+                &database,
+                &sql,
+                schema.as_deref(),
+                cancel_token,
+                options,
+            ),
+        )
+        .await;
+        let _ = result_tx.send(result);
+    });
+    result_rx
+}
+
+/// Message shown when a write exceeded its configured `write_timeout_secs`.
+/// The wording must not claim the statement failed: it did not.
+pub fn detached_write_timeout_message(wait: Duration) -> String {
+    format!(
+        "Statement has not returned after {}s. It is still running on the server and its result is unknown — check the data before retrying. Nothing was cancelled.",
+        wait.as_secs().max(1)
+    )
+}
+
+/// Server-side budget for one statement.
+pub fn statement_server_budget(
+    read_secs: Option<u64>,
+    write_secs: Option<u64>,
+    db_type: Option<DatabaseType>,
+    sql: &str,
+) -> Option<Duration> {
+    resolve_statement_timeout(read_secs, write_secs, db_type, sql).server_budget()
 }
 
 fn validate_query_execution_mode(
@@ -1274,6 +1681,7 @@ pub fn truncate_result_with_max_rows(mut result: db::QueryResult, max_rows: Opti
     let row_limit = query_result_row_limit(max_rows);
     if result.rows.len() > row_limit {
         result.rows.truncate(row_limit);
+        result.raw_key_cells.retain(|cell| cell.row_index < row_limit);
         result.truncated = true;
     }
     result
@@ -1305,6 +1713,12 @@ pub fn agent_execute_query_params(
     if let Some(timeout_secs) = options.timeout_secs {
         params["timeoutSecs"] = serde_json::json!(timeout_secs);
     }
+    if options.report_compilation_errors {
+        params["reportCompilationErrors"] = serde_json::json!(true);
+    }
+    if options.skip_server_output {
+        params["skipServerOutput"] = serde_json::json!(true);
+    }
     params
 }
 
@@ -1335,6 +1749,9 @@ pub fn agent_execute_query_page_params(
     if let Some(timeout_secs) = options.timeout_secs {
         params["timeoutSecs"] = serde_json::json!(timeout_secs);
     }
+    if options.report_compilation_errors {
+        params["reportCompilationErrors"] = serde_json::json!(true);
+    }
     params
 }
 
@@ -1361,7 +1778,11 @@ pub fn agent_close_query_session_params(session_id: &str) -> serde_json::Value {
 
 pub fn is_connection_error(err: &str) -> bool {
     let lower = err.to_lowercase();
-    if is_dbx_query_timeout_error(&lower) || is_agent_rpc_timeout_error(&lower) || is_pool_saturation_error(err) {
+    if is_dbx_query_timeout_error(&lower)
+        || is_mysql_browser_metadata_timeout_error(&lower)
+        || is_agent_rpc_timeout_error(&lower)
+        || is_pool_saturation_error(err)
+    {
         return false;
     }
     lower.contains("connection")
@@ -1395,8 +1816,15 @@ pub fn is_connection_error(err: &str) -> bool {
         || is_os_connection_error(&lower)
 }
 
-pub(crate) fn is_dbx_query_timeout_error(lower: &str) -> bool {
+pub fn is_dbx_query_timeout_error(lower: &str) -> bool {
     lower.starts_with("query timed out after ")
+}
+
+fn is_mysql_browser_metadata_timeout_error(lower: &str) -> bool {
+    // The driver already cancels the statement and retires its connection.
+    // Reconnecting and replaying would restart the same exhausted budget,
+    // including when cancellation itself reported a connection error.
+    lower.starts_with("mysql browser metadata timed out after ")
 }
 
 fn is_agent_rpc_timeout_error(lower: &str) -> bool {
@@ -1416,6 +1844,11 @@ fn should_discard_agent_pool_after_error(err: &str) -> bool {
 }
 
 pub fn pool_error_action(db_type: Option<DatabaseType>, err: &str) -> PoolErrorAction {
+    // The guard already refused the statement before using a replacement
+    // session. Do not replay it or remove a newer valid pool generation.
+    if err.contains("MYSQL_CLIENT_SESSION_LOST") {
+        return PoolErrorAction::Keep;
+    }
     if db_type.is_some_and(|db_type| database_capabilities::is_agent_type(&db_type)) {
         return if should_discard_agent_pool_after_error(err) {
             // Agent user operations are never replayed from an error hint because
@@ -1671,7 +2104,7 @@ async fn sqlserver_pool_is_current(
     matches!(state.pool_handle(pool_key).await, Some(PoolKind::SqlServer(current)) if Arc::ptr_eq(&current, client))
 }
 
-fn query_pool_database<'a>(database: &'a str, catalog: Option<&str>) -> Option<&'a str> {
+pub(crate) fn query_pool_database<'a>(database: &'a str, catalog: Option<&str>) -> Option<&'a str> {
     if database.is_empty() || catalog.is_some() {
         None
     } else {
@@ -1709,28 +2142,74 @@ fn apply_query_timeout_override(budget: &mut DbOperationBudget, timeout_secs: Op
     }
 }
 
-fn oceanbase_mysql_session_timeout_sql(config: Option<&ConnectionConfig>, timeout_secs: Option<u64>) -> Option<String> {
+fn oceanbase_mysql_session_timeout_sql(config: Option<&ConnectionConfig>, timeout: Option<Duration>) -> Option<String> {
     let config = config?;
-    let timeout_secs = timeout_secs.unwrap_or(config.query_timeout_secs);
-    crate::db::oceanbase_mysql::query_timeout_sql(config, timeout_secs)
+    if !crate::db::oceanbase_mysql::is_config(config) {
+        return None;
+    }
+    // OceanBase has no documented unlimited sentinel. Use the documented
+    // session variable maximum when DBX has no statement deadline.
+    const MAX_TIMEOUT_MICROS: u128 = 3_216_672_000_000_000;
+    let micros = timeout.map_or(MAX_TIMEOUT_MICROS, |duration| duration.as_micros().min(MAX_TIMEOUT_MICROS));
+    Some(format!("SET ob_query_timeout = {micros}"))
+}
+
+async fn set_oceanbase_mysql_session_timeout(conn: &mut mysql_async::Conn, sql: Option<&str>) -> Result<(), String> {
+    if let Some(sql) = sql {
+        conn.query_drop(sql).await.map_err(|err| format!("Failed to apply OceanBase query timeout: {err}"))?;
+    }
+    Ok(())
+}
+
+// Keep do_execute_typed's future shallow, as with MySQL transaction settlement.
+fn apply_mysql_client_session_context<'a>(
+    state: &'a AppState,
+    pool_key: &'a str,
+    pool: &'a db::mysql::MySqlPool,
+    conn: &'a mut mysql_async::Conn,
+    database: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+    Box::pin(async move {
+        if pool.is_stateless_http_tunnel() {
+            // COM_INIT_DB updates the bridge's per-client request database;
+            // there is no physical MySQL session to pin or restore here.
+            if !database.is_empty() {
+                db::mysql::select_session_database(conn, database).await?;
+            }
+            return Ok(());
+        }
+        if !pool.is_client_session_pool() {
+            return Ok(());
+        }
+        let is_logical_session = {
+            let configs = state.configs.read().await;
+            crate::connection::config_for_pool_key(pool_key, &configs).is_some_and(|config| {
+                config.db_type == DatabaseType::Mysql
+                    && db::mysql::mysql_catalog_dialect(config.db_type, config.driver_profile.as_deref()).is_none()
+                    && pool_key.starts_with(&format!("{}:session:", config.id))
+                    && !pool_key.ends_with(":role:metadata")
+            })
+        };
+        if is_logical_session && state.mysql_client_session_database_change(pool_key, pool, conn.id(), database).await?
+        {
+            db::mysql::select_session_database(conn, database).await?;
+            state.record_mysql_client_session_database(pool_key, pool, database).await;
+        }
+        Ok(())
+    })
 }
 
 async fn apply_oceanbase_mysql_session_timeout(
     state: &AppState,
     pool_key: &str,
     conn: &mut mysql_async::Conn,
-    timeout_secs: Option<u64>,
+    timeout: Option<Duration>,
 ) -> Result<(), String> {
     let sql = {
         let configs = state.configs.read().await;
-        oceanbase_mysql_session_timeout_sql(crate::connection::config_for_pool_key(pool_key, &configs), timeout_secs)
+        oceanbase_mysql_session_timeout_sql(crate::connection::config_for_pool_key(pool_key, &configs), timeout)
     };
-    if let Some(sql) = sql {
-        // OceanBase enforces query timeouts through a session variable; set it
-        // on the checked-out connection in case the pooled session was reset.
-        conn.query_drop(&sql).await.map_err(|err| format!("Failed to apply OceanBase query timeout: {err}"))?;
-    }
-    Ok(())
+    set_oceanbase_mysql_session_timeout(conn, sql.as_deref()).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1746,19 +2225,30 @@ async fn do_execute_typed(
     transaction_outcome: &mut Option<MysqlAutoCommitTransaction>,
 ) -> Result<db::QueryResult, QueryExecutionError> {
     crate::sql_diagnostics::debug_sql("do_execute", sql);
+    let schema = normalize_execution_schema(schema);
     if let Some(execution_id) = options.execution_id.as_deref() {
         state.running_queries.set_pool_key(execution_id, pool_key.to_string());
     }
     state.touch_pool_activity(pool_key).await;
     let _activity_touch = state.pool_activity_touch(pool_key);
 
-    let query_timeout = resolve_query_timeout(options.timeout_secs);
+    let (statement_read_secs, statement_write_secs, statement_db_type) = {
+        let configs = state.configs.read().await;
+        let config = crate::connection::config_for_pool_key(pool_key, &configs);
+        (
+            options.timeout_secs.or_else(|| config.map(|config| config.query_timeout_secs)),
+            config.and_then(|config| config.effective_write_timeout_secs()),
+            config.map(statement_split_database_type),
+        )
+    };
+    let pool_db_type = connection_database_type_for_pool_key(state, pool_key).await;
+    let query_timeout =
+        statement_server_budget(statement_read_secs, statement_write_secs, statement_db_type.or(pool_db_type), sql);
     // Re-check at statement start so a write that becomes ready after the
     // temporary unlock window expires is still blocked, even if an earlier
     // statement in the same batch is still running.
     check_read_only_for_connection(state, pool_key, sql).await?;
     let operation_budget = operation_budget_for_pool_key(state, pool_key, query_timeout).await;
-    let pool_db_type = connection_database_type_for_pool_key(state, pool_key).await;
     let mysql_catalog_dialect = connection_mysql_catalog_dialect_for_pool_key(state, pool_key).await;
     let pool = state.pool_handle(pool_key).await.ok_or("Connection not found")?;
     // Everything the driver dispatch does for this statement — pool checkout,
@@ -1776,21 +2266,36 @@ async fn do_execute_typed(
         #[cfg(feature = "duckdb-sidecar")]
         PoolKind::DuckDbWorker(client) => {
             let client = client.clone();
+            let operation_cancel = cancel_token.unwrap_or_default();
             if let Some(ref execution_id) = options.execution_id {
-                let cancel_client = client.clone();
+                let operation_cancel = operation_cancel.clone();
                 state.running_queries.register_interrupt(execution_id, move || {
-                    let cancel_client = cancel_client.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) = cancel_client.cancel().await {
-                            log::warn!("Failed to cancel DuckDB worker query: {error}");
-                        }
-                    });
+                    operation_cancel.cancel();
                 });
             }
+            let cancel_token = Some(operation_cancel);
             let sql = sql.to_string();
             let database = database.map(str::to_string);
+            let schema = schema.map(str::to_string);
             let max_rows = options.max_rows;
-            match client.execute_typed(database, sql, max_rows, cancel_token, query_timeout).await {
+            let result = if let Some(page_size) = options.page_size.filter(|_| !is_write_sql(&sql)) {
+                client
+                    .execute_query_page_with_schema(
+                        database,
+                        schema,
+                        sql,
+                        max_rows,
+                        page_size,
+                        options.result_session_id.as_deref(),
+                        cancel_token,
+                        query_timeout,
+                    )
+                    .await
+                    .map_err(db::duckdb_worker_protocol::DuckDbWorkerError::from)
+            } else {
+                client.execute_typed_with_schema(database, schema, sql, max_rows, cancel_token, query_timeout).await
+            };
+            match result {
                 Ok(result) => Ok(result),
                 Err(error) => {
                     let is_control_error = error.message == QUERY_CANCELED
@@ -1827,18 +2332,25 @@ async fn do_execute_typed(
                 Err(err) => return Err(err.into()),
             };
             let connection_id = conn.id();
+            apply_mysql_client_session_context(state, pool_key, &p, &mut conn, database.unwrap_or_default()).await?;
             if let Some(ref execution_id) = options.execution_id {
                 let kill_opts = conn.opts().clone();
+                // The interrupt runs after the user asked to cancel; give the
+                // dedicated kill connection the same infrastructure budget as
+                // the query path instead of the old compile-time 5 s.
+                let kill_timeout = operation_budget.checkout_timeout;
                 state.running_queries.register_interrupt(execution_id, move || {
                     let kill_opts = kill_opts.clone();
                     tokio::spawn(async move {
-                        if let Err(error) = db::mysql::kill_query_with_opts(kill_opts, connection_id).await {
+                        if let Err(error) =
+                            db::mysql::kill_query_with_opts(kill_opts, connection_id, kill_timeout).await
+                        {
                             log::warn!("Failed to cancel MySQL query {connection_id}: {error}");
                         }
                     });
                 });
             }
-            apply_oceanbase_mysql_session_timeout(state, pool_key, &mut conn, options.timeout_secs).await?;
+            apply_oceanbase_mysql_session_timeout(state, pool_key, &mut conn, query_timeout).await?;
             wait_for_result_opt(
                 cancel_token.clone(),
                 query_timeout,
@@ -1854,7 +2366,7 @@ async fn do_execute_typed(
             let statement_result = wait_for_result_opt(
                 execution_cancel_token,
                 query_timeout,
-                db::mysql::execute_query_on_conn_with_limits(
+                db::mysql::execute_query_on_conn_with_limits_with_data_charset(
                     &mut conn,
                     sql,
                     bare,
@@ -1863,6 +2375,7 @@ async fn do_execute_typed(
                     &options.result_key_columns,
                     mysql_dialect,
                     options.execution_id.as_deref(),
+                    p.data_charset(),
                 ),
             )
             .await
@@ -1906,6 +2419,8 @@ async fn do_execute_typed(
                         );
                         let _ = tokio::time::timeout(Duration::from_secs(5), conn.disconnect()).await;
                         state.remove_pool_by_key(pool_key).await;
+                        let statement_error = statement_result.as_ref().err().map(String::as_str);
+                        return Err(mysql_session_lost_message(statement_error, &error).into());
                     }
                 }
             }
@@ -1959,16 +2474,40 @@ async fn do_execute_typed(
             let p = p.clone();
             let max_rows = options.max_rows;
             // SQLite execution runs in spawn_blocking, so cancelling only the
-            // awaitable future leaves the pooled connection occupied. Interrupt
-            // the native statement as soon as the shared cancellation registry
-            // receives the request so the same client session can run again.
-            if let Some(execution_id) = options.execution_id.as_deref() {
-                if let Ok(interrupt) = p.with_connection(|conn| Ok(conn.get_interrupt_handle())) {
-                    state.running_queries.register_interrupt(execution_id, move || interrupt.interrupt());
+            // awaitable future leaves the pooled connection occupied. Capture
+            // the native interrupt handle up front so explicit cancellations,
+            // read timeouts, and dropped futures all interrupt the running
+            // statement immediately and release the pooled connection.
+            let interrupt = p.with_connection(|conn| Ok(conn.get_interrupt_handle())).ok().map(Arc::new);
+            if let (Some(execution_id), Some(interrupt_for_cancel)) =
+                (options.execution_id.as_deref(), interrupt.clone())
+            {
+                state.running_queries.register_interrupt(execution_id, move || interrupt_for_cancel.interrupt());
+            }
+            struct SqliteInterruptGuard {
+                interrupt: Option<Arc<rusqlite::InterruptHandle>>,
+            }
+            impl Drop for SqliteInterruptGuard {
+                fn drop(&mut self) {
+                    if let Some(interrupt) = self.interrupt.take() {
+                        interrupt.interrupt();
+                    }
                 }
             }
-            wait_for_query_opt(cancel_token, query_timeout, db::sqlite::execute_query_with_max_rows(&p, sql, max_rows))
-                .await
+            let mut drop_guard = SqliteInterruptGuard { interrupt: interrupt.clone() };
+            let result = wait_for_query_opt(
+                cancel_token,
+                query_timeout,
+                db::sqlite::execute_query_with_max_rows(&p, sql, max_rows),
+            )
+            .await;
+            let timed_out_or_canceled = result.as_ref().err().is_some_and(|error| {
+                error == QUERY_CANCELED || is_dbx_query_timeout_error(&error.to_ascii_lowercase())
+            });
+            if !timed_out_or_canceled {
+                drop_guard.interrupt = None;
+            }
+            result
         }
         PoolKind::Rqlite(client) => {
             let client = client.clone();
@@ -2026,11 +2565,20 @@ async fn do_execute_typed(
                     Ok(value) => value,
                     Err(err) => return Err(err.into()),
                 };
+            // A display-bound execution must not pay for the rows the caller
+            // discards: the driver stops the TDS stream at `max_rows` and marks
+            // the connection as abandoned, which then gets dropped instead of
+            // returned to the pool. Session-pinned executions keep the old
+            // draining path because the connection carries user state.
+            let stop_at_row_limit =
+                max_rows.is_some() && options.client_session_id.is_none() && !options.use_transaction.unwrap_or(false);
             let execution = async {
                 if execution_mode == QueryExecutionMode::Simple {
                     let mut results =
                         db::sqlserver::execute_simple_batch_with_max_rows(&mut client, &sql, max_rows).await?;
                     Ok(results.remove(0))
+                } else if stop_at_row_limit {
+                    db::sqlserver::execute_query_with_max_rows_stopping(&mut client, &sql, max_rows).await
                 } else {
                     db::sqlserver::execute_query_with_max_rows(&mut client, &sql, max_rows).await
                 }
@@ -2042,7 +2590,11 @@ async fn do_execute_typed(
                     result.execution_time_ms += lock_wait_ms;
                     result
                 });
+            let abandoned = client.take_abandoned_after_row_limit();
             drop(client);
+            if abandoned {
+                state.remove_pool_by_key(pool_key).await;
+            }
             if matches!(result.as_ref(), Err(err) if should_discard_pool_after_error(pool_db_type, err)) {
                 state.remove_pool_by_key(pool_key).await;
             }
@@ -2223,6 +2775,10 @@ async fn do_execute_typed(
             let schema = schema_for_execution_context(pool_db_type, schema).map(|s| s.to_string());
             let max_rows = options.max_rows;
             let rpc_timeout = query_timeout;
+            let options = QueryExecutionOptions {
+                timeout_secs: Some(query_timeout.map_or(0, |timeout| timeout.as_secs())),
+                ..options
+            };
             if is_canceled(&cancel_token) {
                 return Err(canceled_error().into());
             }
@@ -2477,6 +3033,33 @@ fn postgres_preview_fallback_retry_sql(options: &QueryExecutionOptions, error: &
     external_driver_preview_fallback_sql(sql)
 }
 
+/// MySQL-compatible servers that are not actually MySQL (for example HighGo's
+/// MySQL protocol) do not have a `left(json, integer)` overload. The generated
+/// table-data preview wraps JSON columns in `LEFT(...)`, so the preview fails
+/// even though the table itself is readable. Retry once without the generated
+/// wrappers and let the existing large-value markers truncate client-side.
+fn preview_missing_left_function_fallback_sql(
+    options: &QueryExecutionOptions,
+    error: &str,
+    sql: &str,
+) -> Option<String> {
+    if !options.table_data_preview || !is_preview_missing_left_function_error(error) {
+        return None;
+    }
+    external_driver_preview_fallback_sql(sql)
+}
+
+fn is_preview_missing_left_function_error(error: &str) -> bool {
+    let normalized = error.to_ascii_lowercase();
+    if normalized.contains("function left(") && normalized.contains("does not exist") {
+        return true;
+    }
+    // MatrixOne-style servers report the same missing overload as
+    // `ERROR 20203 (HY000): invalid argument function left, bad value
+    // [JSON BIGINT]` when a JSON column holds a non-string scalar (#16799).
+    normalized.contains("invalid argument function left")
+}
+
 /// Dispatches one statement on a native PostgreSQL pool according to the
 /// connection's execution mode and schema context.
 #[allow(clippy::too_many_arguments)]
@@ -2492,6 +3075,7 @@ async fn execute_postgres_pool_statement(
     budget: DbOperationBudget,
     cancel_context: Option<db::postgres::PostgresCancelContext>,
 ) -> Result<db::QueryResult, String> {
+    let schema = db::postgres::normalize_postgres_schema_context(schema);
     if execution_mode == QueryExecutionMode::PostgresReadOnlyTransaction {
         db::postgres::execute_query_in_read_only_transaction_with_rollback(
             pool,
@@ -2701,7 +3285,7 @@ fn external_driver_preview_fallback_sql(sql: &str) -> Option<String> {
     Some(format!("{}{}{}", &sql[..select_end], rewritten_projection, &sql[from_start..]))
 }
 
-fn is_external_driver_method_unsupported(error: &str, method: &str) -> bool {
+pub(crate) fn is_external_driver_method_unsupported(error: &str, method: &str) -> bool {
     let normalized = error.to_ascii_lowercase();
     let method = method.to_ascii_lowercase();
     normalized.contains(&method)
@@ -2724,6 +3308,9 @@ pub(crate) fn external_driver_query_params(
         "schema": schema,
         "maxRows": options.max_rows.unwrap_or(MAX_ROWS),
     });
+    if options.defer_lobs {
+        params["deferLobs"] = serde_json::json!(true);
+    }
     if let Some(fetch_size) = options.fetch_size {
         params["fetchSize"] = serde_json::json!(fetch_size);
     }
@@ -2806,6 +3393,77 @@ type ExecutedSqlStatement<'a> =
 /// Result of [`ExecutedSqlStatement`].
 type ExecutedSqlStatementOutcome = Result<(db::QueryResult, Option<MysqlAutoCommitTransaction>), QueryExecutionError>;
 
+/// Publish `query.started` for one funnel execution. The caller must have
+/// checked `host_observations.is_enabled(KIND_QUERY_STARTED)` first — this
+/// helper allocates unconditionally.
+fn publish_query_started(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    sql: &str,
+    schema: Option<&str>,
+    catalog: Option<&str>,
+    execution_id: Option<&str>,
+) {
+    let (sql_text, sql_truncated) = cap_observation_text(sql);
+    state.host_observations.publish(
+        KIND_QUERY_STARTED,
+        Some(connection_id.to_string()),
+        Some(database.to_string()),
+        serde_json::json!({
+            "executionId": execution_id,
+            "sql": sql_text,
+            "sqlTruncated": sql_truncated,
+            "schema": schema,
+            "catalog": catalog,
+        }),
+    );
+}
+
+/// Publish `query.finished` for one funnel execution. `result` borrows the
+/// outcome so the caller keeps ownership of the execution result.
+#[allow(clippy::too_many_arguments)]
+fn publish_query_finished(
+    state: &AppState,
+    connection_id: &str,
+    database: &str,
+    sql: &str,
+    execution_id: Option<&str>,
+    duration_ms: u64,
+    result: Result<&db::QueryResult, &QueryExecutionError>,
+    cancelled: bool,
+) {
+    let (sql_text, sql_truncated) = cap_observation_text(sql);
+    let mut payload = serde_json::json!({
+        "executionId": execution_id,
+        "sql": sql_text,
+        "sqlTruncated": sql_truncated,
+        "durationMs": duration_ms,
+    });
+    match result {
+        Ok(query_result) => {
+            payload["status"] = serde_json::json!("ok");
+            payload["rowCount"] = serde_json::json!(query_result.rows.len());
+            payload["affectedRows"] = serde_json::json!(query_result.affected_rows);
+            payload["truncated"] = serde_json::json!(query_result.truncated);
+            payload["serverExecuteTimeUs"] = serde_json::json!(query_result.server_execute_time_us);
+            payload["statementDurationMs"] = serde_json::json!(query_result.execution_time_ms as u64);
+        }
+        Err(error) => {
+            payload["status"] = serde_json::json!(if cancelled { "cancelled" } else { "error" });
+            let (message, message_truncated) = cap_observation_text(&error.to_string());
+            payload["error"] = serde_json::json!(message);
+            payload["errorTruncated"] = serde_json::json!(message_truncated);
+        }
+    }
+    state.host_observations.publish(
+        KIND_QUERY_FINISHED,
+        Some(connection_id.to_string()),
+        Some(database.to_string()),
+        payload,
+    );
+}
+
 /// Same as [`execute_sql_statement_with_options_typed`], but also returns how
 /// the MySQL auto-commit settlement left the tab-scoped connection (see
 /// [`MysqlAutoCommitTransaction`]). `None` means the statement did not run on a
@@ -2826,6 +3484,27 @@ pub(crate) async fn execute_sql_statement_with_options_typed_with_outcome(
     // reported with the duration of the whole request, including creating or
     // reconnecting the pool, so the summary matches the loading indicator.
     let request_start = std::time::Instant::now();
+    // Observability tap. This is the single funnel for standalone statements,
+    // every statement of the generic sequential batch loop, AI agent tools and
+    // SQL-file imports, so it is also the only place that must publish query
+    // events. The interest check keeps the hot path allocation-free unless a
+    // plugin actually observes queries.
+    let observe = state.host_observations.is_enabled(KIND_QUERY_STARTED);
+    let observation_execution_id = options.execution_id.clone();
+    if observe {
+        publish_query_started(
+            state,
+            connection_id,
+            database,
+            sql,
+            schema,
+            options.catalog.as_deref(),
+            observation_execution_id.as_deref(),
+        );
+    }
+    // The token is consumed by the inner call; keep a clone so a cancelled
+    // statement can be reported as such instead of as a generic error.
+    let cancel_token_for_observation = cancel_token.clone();
     let result = execute_sql_statement_with_options_typed_inner(
         state,
         connection_id,
@@ -2837,6 +3516,18 @@ pub(crate) async fn execute_sql_statement_with_options_typed_with_outcome(
         &mut transaction,
     )
     .await;
+    if observe {
+        publish_query_finished(
+            state,
+            connection_id,
+            database,
+            sql,
+            observation_execution_id.as_deref(),
+            request_start.elapsed().as_millis() as u64,
+            result.as_ref(),
+            is_canceled(&cancel_token_for_observation),
+        );
+    }
     if invalidate {
         crate::object_cache::invalidate_connection_object_cache(&state.storage, connection_id).await;
     }
@@ -2992,6 +3683,28 @@ async fn execute_sql_statement_with_options_typed_inner(
         result.map_err(|error| error.with_omitted_sql_context(sql))
     };
 
+    if let Err(error) = &result {
+        if let Some(fallback_sql) = preview_missing_left_function_fallback_sql(&options, &error.to_string(), sql) {
+            log::warn!(
+                "[query] table data preview failed because the server has no left() overload; retrying without generated left() wrappers"
+            );
+            return with_sql_context(
+                do_execute_typed(
+                    state,
+                    &pool_key,
+                    mysql_dialect,
+                    Some(database),
+                    &fallback_sql,
+                    schema,
+                    cancel_token.clone(),
+                    options.clone(),
+                    &mut None,
+                )
+                .await,
+            );
+        }
+    }
+
     let action = result.as_ref().err().map(|error| query_execution_error_action(db_type, sql, error));
     if let Some(initial_error) = result.as_ref().err() {
         if let Some(recovered) = recover_postgres_create_table_after_connection_error(
@@ -3093,9 +3806,10 @@ async fn execute_postgres_drop_database(
         }
     };
 
-    let query_timeout = resolve_query_timeout(options.timeout_secs);
+    // DROP DATABASE waits for every other session to leave; the read budget is not
+    // the right bound for that.
     let max_rows = options.max_rows;
-    wait_for_query_opt(cancel_token, query_timeout, async {
+    wait_for_query_opt(cancel_token, None, async {
         db::postgres::terminate_current_user_database_backends(&pool, target_database).await?;
         db::postgres::execute_query_with_max_rows(&pool, sql, max_rows).await
     })
@@ -3118,6 +3832,13 @@ fn postgres_drop_database_admin_database(target_database: &str) -> &'static str 
 }
 
 fn parse_drop_database_target(sql: &str) -> Option<String> {
+    // Every PostgreSQL statement passes through here; only parse the ones
+    // that can be a DROP DATABASE.
+    if !crate::sql::contains_ascii_case_insensitive(sql, "drop")
+        || !crate::sql::contains_ascii_case_insensitive(sql, "database")
+    {
+        return None;
+    }
     let dialect = PostgreSqlDialect {};
     let statements = Parser::parse_sql(&dialect, sql).ok()?;
     let [Statement::Drop { object_type, names, .. }] = statements.as_slice() else {
@@ -3151,6 +3872,82 @@ pub struct LargeValueRequest {
     pub download_encoding: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LargeValueCompletion {
+    Failed,
+    Cancelled,
+    Unknown,
+}
+
+#[derive(Debug, Clone)]
+pub struct LargeValueOperationError {
+    pub status: LargeValueCompletion,
+    pub message: String,
+}
+
+impl std::fmt::Display for LargeValueOperationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for LargeValueOperationError {}
+
+impl From<String> for LargeValueOperationError {
+    fn from(message: String) -> Self {
+        Self { status: LargeValueCompletion::Failed, message }
+    }
+}
+
+impl From<&str> for LargeValueOperationError {
+    fn from(message: &str) -> Self {
+        message.to_string().into()
+    }
+}
+
+impl LargeValueOperationError {
+    fn cancelled() -> Self {
+        Self { status: LargeValueCompletion::Cancelled, message: canceled_error() }
+    }
+
+    fn unknown(message: String) -> Self {
+        Self { status: LargeValueCompletion::Unknown, message }
+    }
+
+    fn from_agent(error: AgentCallError) -> Self {
+        use crate::db::agent_driver::AgentErrorCategory;
+        let status = match &error {
+            AgentCallError::Structured { context, .. } if context.category == AgentErrorCategory::Canceled => {
+                LargeValueCompletion::Cancelled
+            }
+            AgentCallError::Structured { .. } | AgentCallError::Legacy { .. } => LargeValueCompletion::Failed,
+            _ => LargeValueCompletion::Unknown,
+        };
+        Self { status, message: error.into_legacy_string() }
+    }
+}
+
+async fn wait_for_large_value_resource<T>(
+    cancel: Option<CancellationToken>,
+    timeout: Option<Duration>,
+    future: impl std::future::Future<Output = T>,
+    report_completion: bool,
+) -> Result<T, LargeValueOperationError> {
+    if !report_completion {
+        return wait_for_value_opt(cancel, timeout, future).await.map_err(Into::into);
+    }
+    if let Some(token) = cancel {
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(LargeValueOperationError::cancelled()),
+            value = wait_for_value_opt(None, timeout, future) => value.map_err(Into::into),
+        }
+    } else {
+        wait_for_value_opt(None, timeout, future).await.map_err(Into::into)
+    }
+}
+
 /// Fetches only the original captured locator; never retries by selecting the current row.
 pub async fn request_large_value(
     state: &AppState,
@@ -3180,41 +3977,126 @@ async fn request_large_value_with_cancel(
     release: bool,
     cancel_token: Option<CancellationToken>,
 ) -> Result<serde_json::Value, String> {
+    request_large_value_internal(state, request, release, cancel_token, false).await.map_err(|error| error.message)
+}
+
+pub async fn request_large_value_reported(
+    state: &AppState,
+    request: LargeValueRequest,
+) -> Result<serde_json::Value, LargeValueOperationError> {
+    let registered = request.execution_id.as_ref().map(|id| {
+        state.running_queries.register_task(
+            id.clone(),
+            crate::query_cancel::RunningTaskMetadata::query(
+                request.connection_id.clone(),
+                request.database.clone(),
+                request.client_session_id.clone(),
+            ),
+        )
+    });
+    let cancel = registered.as_ref().map(|task| task.token());
+    request_large_value_internal(state, request, false, cancel, true).await
+}
+
+async fn request_large_value_internal(
+    state: &AppState,
+    request: LargeValueRequest,
+    release: bool,
+    cancel_token: Option<CancellationToken>,
+    report_completion: bool,
+) -> Result<serde_json::Value, LargeValueOperationError> {
     if request.value_ref.len() > 128 || (!release && (request.limit == 0 || request.limit > 4096)) {
-        return Err("Invalid LOB chunk request".to_string());
+        return Err("Invalid LOB chunk request".into());
     }
     let method = if release { "release_large_value" } else { "read_large_value_chunk" };
     let params = serde_json::json!({ "valueRef": request.value_ref, "offset": request.offset, "limit": request.limit });
     let timeout = Some(std::time::Duration::from_secs(30));
     if let Some(txn_id) = request.txn_session_id.as_deref() {
         let connection = {
-            let mut sessions =
-                wait_for_value_opt(cancel_token.clone(), timeout, state.transaction_sessions.write()).await?;
+            let mut sessions = wait_for_large_value_resource(
+                cancel_token.clone(),
+                timeout,
+                state.transaction_sessions.write(),
+                report_completion,
+            )
+            .await?;
             let session = sessions.get_mut(txn_id).ok_or(MANUAL_TRANSACTION_SESSION_NOT_FOUND_ERROR)?;
             if session.connection_id != request.connection_id
                 || session.busy
-                || session.last_activity.elapsed().as_secs() >= MANUAL_TRANSACTION_IDLE_TIMEOUT_SECS
+                || session.last_activity.elapsed() >= session.idle_timeout
             {
-                return Err("LOB transaction context expired or busy".to_string());
+                return Err("LOB transaction context expired or busy".into());
             }
             session.last_activity = std::time::Instant::now();
             Arc::clone(&session.connection)
         };
-        let connection = wait_for_value_opt(cancel_token.clone(), timeout, connection.lock()).await?;
-        let TxnConnection::Agent { client, .. } = &*connection else {
-            return Err("LOB snapshot chunks require an agent transaction".to_string());
+        let connection =
+            wait_for_large_value_resource(cancel_token.clone(), timeout, connection.lock(), report_completion).await?;
+        let result = match &*connection {
+            TxnConnection::Agent { client, .. } => {
+                let mut client =
+                    wait_for_large_value_resource(cancel_token.clone(), timeout, client.lock(), report_completion)
+                        .await?;
+                if report_completion {
+                    if is_canceled(&cancel_token) {
+                        return Err(LargeValueOperationError::cancelled());
+                    }
+                    client
+                        .call_typed_with_timeout_and_cancel(method, params, timeout, None)
+                        .await
+                        .map_err(LargeValueOperationError::from_agent)
+                } else {
+                    client
+                        .call_with_timeout_and_cancel(method, params, timeout, cancel_token.clone())
+                        .await
+                        .map_err(Into::into)
+                }
+            }
+            TxnConnection::ExternalDriver { session, config, .. } => {
+                let mut params = params;
+                params["connection"] = serde_json::json!(config.as_ref());
+                if report_completion {
+                    if is_canceled(&cancel_token) {
+                        return Err(LargeValueOperationError::cancelled());
+                    }
+                    session
+                        .invoke_with_timeout::<serde_json::Value>(method, params, timeout)
+                        .await
+                        .map_err(LargeValueOperationError::unknown)
+                } else {
+                    wait_for_value_opt(
+                        cancel_token.clone(),
+                        timeout,
+                        session.invoke_with_timeout::<serde_json::Value>(method, params, timeout),
+                    )
+                    .await?
+                    .map_err(Into::into)
+                }
+            }
+            _ => return Err("LOB snapshot chunks require a supported transaction".into()),
         };
-        let result = wait_for_value_opt(cancel_token.clone(), timeout, client.lock())
-            .await?
-            .call_with_timeout_and_cancel(method, params, timeout, cancel_token.clone())
-            .await;
+        if report_completion {
+            // An unconfirmed RPC must not become a settled local error after a
+            // concurrent transaction removal or cancellation.
+            let value = result?;
+            if is_canceled(&cancel_token) {
+                return Err(LargeValueOperationError::cancelled());
+            }
+            if !wait_for_large_value_resource(cancel_token, timeout, state.transaction_sessions.read(), true)
+                .await?
+                .contains_key(txn_id)
+            {
+                return Err("LOB transaction context expired".into());
+            }
+            return Ok(value);
+        }
         if !wait_for_value_opt(cancel_token, timeout, state.transaction_sessions.read()).await?.contains_key(txn_id) {
-            return Err("LOB transaction context expired".to_string());
+            return Err("LOB transaction context expired".into());
         }
         return result;
     }
     let pool_database = query_pool_database(&request.database, request.catalog.as_deref());
-    let (pool_key, handle) = wait_for_value_opt(
+    let (pool_key, handle) = wait_for_large_value_resource(
         cancel_token.clone(),
         timeout,
         state.existing_workload_pool_for_session(
@@ -3222,15 +4104,58 @@ async fn request_large_value_with_cancel(
             pool_database,
             request.client_session_id.as_deref(),
         ),
+        report_completion,
     )
     .await?
     .ok_or_else(|| "LOB context has expired; rerun the query".to_string())?;
     let _activity = state.pool_activity_touch(pool_key.as_str());
-    let PoolKind::Agent(client) = handle else {
-        return Err("LOB snapshot chunks require an agent connection".to_string());
-    };
-    let mut client = wait_for_value_opt(cancel_token.clone(), timeout, client.lock()).await?;
-    client.call_with_timeout_and_cancel(method, params, timeout, cancel_token).await
+    match handle {
+        PoolKind::Agent(client) => {
+            let mut client =
+                wait_for_large_value_resource(cancel_token.clone(), timeout, client.lock(), report_completion).await?;
+            if report_completion {
+                if is_canceled(&cancel_token) {
+                    return Err(LargeValueOperationError::cancelled());
+                }
+                let value = client
+                    .call_typed_with_timeout_and_cancel(method, params, timeout, None)
+                    .await
+                    .map_err(LargeValueOperationError::from_agent)?;
+                if is_canceled(&cancel_token) {
+                    return Err(LargeValueOperationError::cancelled());
+                }
+                Ok(value)
+            } else {
+                client.call_with_timeout_and_cancel(method, params, timeout, cancel_token).await.map_err(Into::into)
+            }
+        }
+        PoolKind::ExternalDriver { session, config, .. } => {
+            let mut params = params;
+            params["connection"] = serde_json::json!(config.as_ref());
+            if report_completion {
+                if is_canceled(&cancel_token) {
+                    return Err(LargeValueOperationError::cancelled());
+                }
+                let value = session
+                    .invoke_with_timeout::<serde_json::Value>(method, params, timeout)
+                    .await
+                    .map_err(LargeValueOperationError::unknown)?;
+                if is_canceled(&cancel_token) {
+                    return Err(LargeValueOperationError::cancelled());
+                }
+                Ok(value)
+            } else {
+                wait_for_value_opt(
+                    cancel_token,
+                    timeout,
+                    session.invoke_with_timeout::<serde_json::Value>(method, params, timeout),
+                )
+                .await?
+                .map_err(Into::into)
+            }
+        }
+        _ => Err("LOB snapshot chunks require a supported connection".into()),
+    }
 }
 
 pub async fn write_large_value_snapshot(
@@ -3352,6 +4277,8 @@ pub async fn close_query_session(
     let pool_handle = state.pool_handle(&pool_key).await;
     let pool = pool_handle.as_ref().ok_or("Connection not found")?;
     match pool {
+        #[cfg(feature = "duckdb-sidecar")]
+        PoolKind::DuckDbWorker(client) => client.close_query_session(session_id).await,
         PoolKind::Agent(client) => {
             let client = client.clone();
             let mut client = client.lock().await;
@@ -3388,6 +4315,46 @@ pub async fn close_query_session(
         }
         _ => Ok(false),
     }
+}
+
+/// Close only the result cursor held by this transaction; never open a normal
+/// pool or commit/roll back the transaction as part of result cleanup.
+pub async fn close_manual_transaction_query_session(
+    state: &AppState,
+    connection_id: &str,
+    txn_session_id: &str,
+    session_id: &str,
+) -> Result<bool, String> {
+    let connection = {
+        let sessions = state.transaction_sessions.read().await;
+        let Some(session) = sessions.get(txn_session_id) else {
+            return Ok(false);
+        };
+        if session.connection_id != connection_id {
+            return Err("Transaction session belongs to a different connection".to_string());
+        }
+        Arc::clone(&session.connection)
+    };
+    let connection = connection.lock().await;
+    match &*connection {
+        TxnConnection::Agent { client, .. } => client.lock().await.close_query_session(session_id).await,
+        _ => Ok(false),
+    }
+}
+
+/// Whether an open manual transaction can page a query through an Agent
+/// result-session cursor. Only Agent transaction connections host cursors;
+/// native (PostgreSQL/MySQL/SQL Server) and external-driver transactions page
+/// with SQL only.
+pub async fn manual_transaction_supports_agent_cursor(state: &AppState, txn_session_id: &str) -> bool {
+    let sessions = state.transaction_sessions.read().await;
+    let Some(session) = sessions.get(txn_session_id) else {
+        return false;
+    };
+    let Ok(connection) = session.connection.try_lock() else {
+        return false;
+    };
+    matches!(&*connection, TxnConnection::Agent { .. })
 }
 
 pub async fn execute_multi_core(
@@ -3527,6 +4494,172 @@ pub async fn execute_multi_core_with_options_for_client_and_progress_typed(
         }
         results
     })
+}
+
+/// Batch-scoped observation state for the native batch paths (MySQL
+/// multi-statement pipeline and SQL Server agent GO batches).
+///
+/// Event shape: one `query.started` for the batch (`scope: "batch"`, with
+/// `statementCount`), one `query.finished` per reported statement
+/// (`scope: "statement"`, with `statementIndex`), and one terminal
+/// `query.finished` (`scope: "batch"`, `batchComplete: true`). `scope` is the
+/// stable discriminator: a consumer that counts statements must ignore
+/// `scope: "batch"` events, and only the `batchComplete` event closes the
+/// batch. Because a native batch can fail before the driver reports anything
+/// (read-only rejection, pool start failure, cancellation before the first
+/// statement), [`BatchObservation::finish`] publishes that terminal event on
+/// every exit path, so observers never keep an execution open.
+struct BatchObservation {
+    bus: crate::observability::HostObservationBus,
+    execution_id: Option<String>,
+    connection_id: String,
+    database: String,
+    statement_count: usize,
+    started_at: std::time::Instant,
+    completed_statements: Arc<AtomicUsize>,
+}
+
+impl BatchObservation {
+    fn start(
+        bus: &crate::observability::HostObservationBus,
+        connection_id: &str,
+        database: &str,
+        sql: &str,
+        schema: Option<&str>,
+        statement_count: usize,
+        execution_id: Option<String>,
+    ) -> Self {
+        let (batch_sql, batch_sql_truncated) = cap_observation_text(sql);
+        bus.publish(
+            KIND_QUERY_STARTED,
+            Some(connection_id.to_string()),
+            Some(database.to_string()),
+            serde_json::json!({
+                "executionId": execution_id,
+                "sql": batch_sql,
+                "sqlTruncated": batch_sql_truncated,
+                "schema": schema,
+                "statementCount": statement_count,
+                "batch": true,
+                "scope": "batch",
+            }),
+        );
+        Self {
+            bus: bus.clone(),
+            execution_id,
+            connection_id: connection_id.to_string(),
+            database: database.to_string(),
+            statement_count,
+            started_at: std::time::Instant::now(),
+            completed_statements: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Wraps the caller's progress callback so every reported statement also
+    /// produces a `query.finished` observation.
+    fn progress_callback(
+        &self,
+        statements: Vec<String>,
+        original: Option<ExecuteMultiProgressCallback>,
+    ) -> ExecuteMultiProgressCallback {
+        let bus = self.bus.clone();
+        let execution_id = self.execution_id.clone();
+        let connection_id = self.connection_id.clone();
+        let database = self.database.clone();
+        let completed_statements = self.completed_statements.clone();
+        Arc::new(move |item: ExecuteMultiProgress| {
+            completed_statements.fetch_add(1, Ordering::Relaxed);
+            let mut payload = serde_json::json!({
+                "executionId": execution_id,
+                "statementIndex": item.statement_index,
+                "statementTotal": item.total,
+                "durationMs": item.execution_time_ms as u64,
+                "affectedRows": item.affected_rows,
+                "batch": true,
+                "scope": "statement",
+            });
+            // The generic loop reports `statement_index + offset` for grouped
+            // statements; `get` tolerates a report that runs past the split.
+            if let Some(statement_sql) = statements.get(item.statement_index) {
+                let (sql_text, sql_truncated) = cap_observation_text(statement_sql);
+                payload["sql"] = serde_json::json!(sql_text);
+                payload["sqlTruncated"] = serde_json::json!(sql_truncated);
+            }
+            payload["status"] = serde_json::json!(if item.success { "ok" } else { "error" });
+            if let Some(error) = &item.error {
+                // `BackendError` models structured failures and has no Display
+                // impl; its JSON form is the same shape the frontend receives.
+                let message = serde_json::to_string(error).unwrap_or_else(|_| format!("{error:?}"));
+                let (message, message_truncated) = cap_observation_text(&message);
+                payload["error"] = serde_json::json!(message);
+                payload["errorTruncated"] = serde_json::json!(message_truncated);
+            }
+            bus.publish(KIND_QUERY_FINISHED, Some(connection_id.clone()), Some(database.clone()), payload);
+            if let Some(original) = &original {
+                original(item);
+            }
+        })
+    }
+
+    /// Publishes the batch terminal event. Exactly one call per started batch.
+    fn finish(&self, status: &str, failed_statements: usize, error: Option<String>) {
+        let mut payload = serde_json::json!({
+            "executionId": self.execution_id,
+            "batch": true,
+            "batchComplete": true,
+            "scope": "batch",
+            "status": status,
+            "statementCount": self.statement_count,
+            "completedStatements": self.completed_statements.load(Ordering::Relaxed),
+            "failedStatements": failed_statements,
+            "durationMs": self.started_at.elapsed().as_millis() as u64,
+        });
+        if let Some(error) = error {
+            let (message, truncated) = cap_observation_text(&error);
+            payload["error"] = serde_json::json!(message);
+            payload["errorTruncated"] = serde_json::json!(truncated);
+        }
+        self.bus.publish(KIND_QUERY_FINISHED, Some(self.connection_id.clone()), Some(self.database.clone()), payload);
+    }
+}
+
+/// Terminal status for a native batch.
+///
+/// The outer `Result` alone is not enough: MySQL connection acquisition and
+/// other pre-statement failures return `Ok` with a single `execution_error`
+/// result, and `continue_on_error` batches return `Ok` results that still
+/// contain failures. Cancellation wins over statement errors because the user
+/// stopped the run; `failedStatements` still tells consumers whether any
+/// statement had failed before that.
+fn batch_terminal_status(
+    outcome: &Result<Vec<ExecuteMultiResult>, QueryExecutionError>,
+    cancelled: bool,
+) -> (&'static str, usize, Option<String>) {
+    match outcome {
+        Err(error) => {
+            // A cancel can surface as an error (for example
+            // `wait_for_result_opt` while switching the MySQL catalog context)
+            // and the cancellation token may be the only evidence, so check
+            // both before reporting a failure.
+            let cancelled = cancelled || matches!(error, QueryExecutionError::Canceled { .. });
+            (if cancelled { "cancelled" } else { "error" }, 0, Some(error.to_string()))
+        }
+        Ok(results) => {
+            let failed = results.iter().filter(|result| result.execution_error).count();
+            let error = results
+                .iter()
+                .find(|result| result.execution_error)
+                .and_then(|result| result.error.as_ref())
+                .map(|error| serde_json::to_string(error).unwrap_or_else(|_| format!("{error:?}")));
+            if cancelled {
+                ("cancelled", failed, error)
+            } else if failed > 0 {
+                ("error", failed, error)
+            } else {
+                ("ok", 0, None)
+            }
+        }
+    }
 }
 
 async fn execute_multi_core_with_options_for_client_and_progress_typed_inner(
@@ -3677,123 +4810,224 @@ async fn execute_multi_core_with_options_for_client_and_progress_typed_inner(
             Ok((result, transaction)) => (Ok(result), transaction),
             Err(error) => (Err(error), None),
         };
-        return single_statement_multi_result(result, table_data_preview, transaction);
+        return single_statement_multi_result_with_charset(
+            result,
+            table_data_preview,
+            transaction,
+            mysql_pool.as_ref().and_then(|(pool, _)| pool.data_charset()),
+        );
     }
 
-    if let Some((pool, mode)) = mysql_pool {
-        // Read-only check for MySQL batch path
-        check_read_only_for_connection_multi(state, &pool_key, &statements).await?;
-        let mysql_dialect = connection_mysql_query_dialect(state, connection_id).await;
-        let mysql_catalog_dialect = connection_mysql_catalog_dialect(state, connection_id).await;
-        return execute_multi_mysql(
-            state,
-            &pool_key,
-            db_type,
-            &pool,
-            mode,
-            mysql_dialect,
-            mysql_catalog_dialect,
+    // Native batch paths (MySQL multi-statement pipeline and SQL Server GO
+    // batches) bypass the per-statement funnel, so their observations come
+    // from the progress reports. The generic sequential loop below re-enters
+    // `execute_sql_statement_with_options_typed` for each statement and is
+    // already covered by the funnel; wrapping it again would double count.
+    let native_batch = mysql_pool.is_some() || complete_sqlserver_agent_batch;
+    let batch_observation = if native_batch && state.host_observations.is_enabled(KIND_QUERY_STARTED) {
+        Some(BatchObservation::start(
+            &state.host_observations,
+            connection_id,
             database,
-            &statements,
-            cancel_token,
-            options,
-            progress.as_ref(),
-        )
-        .await
-        .map_err(Into::into);
-    }
+            sql,
+            schema,
+            statements.len(),
+            options.execution_id.clone(),
+        ))
+    } else {
+        None
+    };
+    let progress = match &batch_observation {
+        Some(observation) => Some(observation.progress_callback(statements.clone(), progress)),
+        None => progress,
+    };
 
-    // Some Agent drivers cannot execute another statement while a paged result
-    // cursor remains open on the same physical connection. Multi-result execution
-    // therefore reads a bounded first page without retaining those cursors.
-    let statement_options = options_for_sequential_statements(&options, statements.len(), db_type);
-    let mut results = Vec::with_capacity(statements.len());
-    for (statement_index, stmt) in statements.iter().enumerate() {
-        if is_canceled(&cancel_token) {
-            let error = canceled_query_execution_error();
-            results.push(ExecuteMultiResult::execution_error_with_backend(
-                error_query_result(error.clone().into_legacy_string()),
-                Some(statement_index),
-                error.into_backend_error(),
-            ));
-            break;
+    // Early failures (read-only rejection, pool start failure, cancellation
+    // before the first statement) never reach the progress callback, so the
+    // batch terminal is published here for every exit path.
+    let cancel_token_for_observation = cancel_token.clone();
+    let outcome: Result<Vec<ExecuteMultiResult>, QueryExecutionError> = if let Some((pool, mode)) = mysql_pool {
+        // Read-only check for MySQL batch path
+        match check_read_only_for_connection_multi(state, &pool_key, &statements).await {
+            Err(error) => Err(error.into()),
+            Ok(()) => {
+                let mysql_dialect = connection_mysql_query_dialect(state, connection_id).await;
+                let mysql_catalog_dialect = connection_mysql_catalog_dialect(state, connection_id).await;
+                let first = execute_multi_mysql(
+                    state,
+                    &pool_key,
+                    db_type,
+                    &pool,
+                    mode,
+                    mysql_dialect,
+                    mysql_catalog_dialect,
+                    database,
+                    &statements,
+                    cancel_token.clone(),
+                    options.clone(),
+                    progress.as_ref(),
+                )
+                .await;
+                match first {
+                    Ok(results)
+                        if should_retry_mysql_batch_after_connection_error(
+                            db_type,
+                            &statements,
+                            &results,
+                            is_canceled(&cancel_token),
+                        ) =>
+                    {
+                        // The batch path used to surface a stale-connection error
+                        // directly while the single-statement path reconnected and
+                        // replayed ordinary reads. A proxy or server idle timeout
+                        // drops the socket between the checkout PING and the query,
+                        // which is indistinguishable here (#15668). Replay this
+                        // read-only batch once on a fresh pool. Progress is not
+                        // re-reported: the first attempt already published its
+                        // terminal.
+                        let pool_database = query_pool_database(database, options.catalog.as_deref());
+                        let reconnected = state
+                            .reconnect_pool_for_session(
+                                connection_id,
+                                pool_database,
+                                options.client_session_id.as_deref(),
+                            )
+                            .await;
+                        match reconnected {
+                            Ok(new_key) => match state.pool_handle(&new_key).await {
+                                Some(PoolKind::Mysql(new_pool, new_mode)) => execute_multi_mysql(
+                                    state,
+                                    &new_key,
+                                    db_type,
+                                    &new_pool,
+                                    new_mode,
+                                    mysql_dialect,
+                                    mysql_catalog_dialect,
+                                    database,
+                                    &statements,
+                                    cancel_token,
+                                    options,
+                                    None,
+                                )
+                                .await
+                                .map_err(Into::into),
+                                _ => Ok(results),
+                            },
+                            Err(_) => Ok(results),
+                        }
+                    }
+                    other => other.map_err(Into::into),
+                }
+            }
         }
-        let execution = if complete_sqlserver_agent_batch {
-            Box::pin(sqlserver_agent_batch::execute(
-                state,
-                &pool_key,
-                database,
-                stmt,
-                schema,
-                cancel_token.clone(),
-                statement_options.clone(),
-            ))
-            .await
-        } else {
-            execute_sql_statement_with_options_typed(
-                state,
-                connection_id,
-                database,
-                stmt,
-                schema,
-                cancel_token.clone(),
-                statement_options.clone(),
-            )
-            .await
-            .map(|result| vec![result])
-        };
-        match execution {
-            Ok(batch_results) => {
-                for result in batch_results {
+    } else {
+        // Some Agent drivers cannot execute another statement while a paged result
+        // cursor remains open on the same physical connection. Multi-result execution
+        // therefore reads a bounded first page without retaining those cursors.
+        let statement_options = options_for_sequential_statements(&options, statements.len(), db_type);
+        let mut results = Vec::with_capacity(statements.len());
+        let mut duckdb_context_overridden = false;
+        for (statement_index, stmt) in statements.iter().enumerate() {
+            if is_canceled(&cancel_token) {
+                let error = canceled_query_execution_error();
+                results.push(ExecuteMultiResult::execution_error_with_backend(
+                    error_query_result(error.clone().into_legacy_string()),
+                    Some(statement_index),
+                    error.into_backend_error(),
+                ));
+                break;
+            }
+            let (stmt_database, stmt_schema) = if db_type == Some(DatabaseType::DuckDb) && duckdb_context_overridden {
+                ("", None)
+            } else {
+                (database, schema)
+            };
+            let execution = if complete_sqlserver_agent_batch {
+                Box::pin(sqlserver_agent_batch::execute(
+                    state,
+                    &pool_key,
+                    stmt_database,
+                    stmt,
+                    stmt_schema,
+                    cancel_token.clone(),
+                    statement_options.clone(),
+                ))
+                .await
+            } else {
+                execute_sql_statement_with_options_typed(
+                    state,
+                    connection_id,
+                    stmt_database,
+                    stmt,
+                    stmt_schema,
+                    cancel_token.clone(),
+                    statement_options.clone(),
+                )
+                .await
+                .map(|result| vec![result])
+            };
+            match execution {
+                Ok(batch_results) => {
+                    if db_type == Some(DatabaseType::DuckDb)
+                        && db::duckdb_sql::statement_changes_duckdb_session_namespace(stmt)
+                    {
+                        duckdb_context_overridden = true;
+                    }
+                    for result in batch_results {
+                        report_execute_multi_progress(
+                            progress.as_ref(),
+                            statement_index,
+                            statements.len(),
+                            &result,
+                            true,
+                            None,
+                        );
+                        results.push(if complete_sqlserver_agent_batch {
+                            // One GO batch can contain several statements/results;
+                            // do not label every result as its first statement.
+                            ExecuteMultiResult::success_with_optional_server_large_values(
+                                result,
+                                options.table_data_preview,
+                            )
+                        } else {
+                            ExecuteMultiResult::success_with_index_and_optional_server_large_values(
+                                result,
+                                statement_index,
+                                options.table_data_preview,
+                            )
+                        });
+                    }
+                }
+                Err(error) => {
+                    let action = query_execution_error_action(db_type, stmt, &error);
+                    let result = error_query_result(error.clone().into_legacy_string());
+                    let backend_error = error.into_backend_error();
                     report_execute_multi_progress(
                         progress.as_ref(),
                         statement_index,
                         statements.len(),
                         &result,
-                        true,
-                        None,
+                        false,
+                        Some(backend_error.clone()),
                     );
-                    results.push(if complete_sqlserver_agent_batch {
-                        // One GO batch can contain several statements/results;
-                        // do not label every result as its first statement.
-                        ExecuteMultiResult::success_with_optional_server_large_values(
-                            result,
-                            options.table_data_preview,
-                        )
-                    } else {
-                        ExecuteMultiResult::success_with_index_and_optional_server_large_values(
-                            result,
-                            statement_index,
-                            options.table_data_preview,
-                        )
-                    });
-                }
-            }
-            Err(error) => {
-                let action = query_execution_error_action(db_type, stmt, &error);
-                let result = error_query_result(error.clone().into_legacy_string());
-                let backend_error = error.into_backend_error();
-                report_execute_multi_progress(
-                    progress.as_ref(),
-                    statement_index,
-                    statements.len(),
-                    &result,
-                    false,
-                    Some(backend_error.clone()),
-                );
-                results.push(ExecuteMultiResult::execution_error_with_backend(
-                    result,
-                    Some(statement_index),
-                    backend_error,
-                ));
-                if !should_continue_batch_after_error(continue_on_error, action) {
-                    break;
+                    results.push(ExecuteMultiResult::execution_error_with_backend(
+                        result,
+                        Some(statement_index),
+                        backend_error,
+                    ));
+                    if !should_continue_batch_after_error(continue_on_error, action) {
+                        break;
+                    }
                 }
             }
         }
+        Ok(results)
+    };
+    if let Some(observation) = &batch_observation {
+        let (status, failed, error) = batch_terminal_status(&outcome, is_canceled(&cancel_token_for_observation));
+        observation.finish(status, failed, error);
     }
-
-    Ok(results)
+    outcome
 }
 
 /// Split a batch script into the statements the core will execute, using the
@@ -3866,8 +5100,21 @@ fn single_statement_multi_result(
     table_data_preview: bool,
     transaction: Option<MysqlAutoCommitTransaction>,
 ) -> Result<Vec<ExecuteMultiResult>, QueryExecutionError> {
+    single_statement_multi_result_with_charset(result, table_data_preview, transaction, None)
+}
+
+fn single_statement_multi_result_with_charset(
+    result: Result<db::QueryResult, QueryExecutionError>,
+    table_data_preview: bool,
+    transaction: Option<MysqlAutoCommitTransaction>,
+    data_charset: Option<db::mysql::MySqlDataCharset>,
+) -> Result<Vec<ExecuteMultiResult>, QueryExecutionError> {
     result.map(|result| {
-        let mut result = ExecuteMultiResult::success_with_optional_server_large_values(result, table_data_preview);
+        let mut result = ExecuteMultiResult::success_with_optional_server_large_values_and_charset(
+            result,
+            table_data_preview,
+            data_charset,
+        );
         if let Some(transaction) = transaction {
             transaction.mark(&mut result);
         }
@@ -3888,9 +5135,15 @@ fn mysql_single_statement_uses_batch_route(
 }
 
 trait MysqlBatchStatementExecutor {
+    fn data_charset(&self) -> Option<db::mysql::MySqlDataCharset> {
+        None
+    }
+
     fn table_data_preview(&self) -> bool {
         false
     }
+
+    fn on_non_result_batch_fewer_results(&mut self) {}
 
     async fn execute_statement(&mut self, statement: &str) -> Result<Vec<db::mysql::MySqlQueryResult>, String>;
 
@@ -3911,19 +5164,32 @@ trait MysqlBatchStatementExecutor {
                     return db::mysql::MySqlNonResultBatchOutcome {
                         results,
                         error: Some("A non-result MySQL batch statement returned multiple results.".to_string()),
+                        fewer_results_than_expected: false,
                     };
                 }
-                Err(error) => return db::mysql::MySqlNonResultBatchOutcome { results, error: Some(error) },
+                Err(error) => {
+                    return db::mysql::MySqlNonResultBatchOutcome {
+                        results,
+                        error: Some(error),
+                        fewer_results_than_expected: false,
+                    };
+                }
             }
         }
-        db::mysql::MySqlNonResultBatchOutcome { results, error: None }
+        db::mysql::MySqlNonResultBatchOutcome { results, error: None, fewer_results_than_expected: false }
     }
 }
 
 struct MysqlBatchConnection<'a> {
+    pool: &'a db::mysql::MySqlPool,
+    data_charset: Option<db::mysql::MySqlDataCharset>,
     conn: &'a mut mysql_async::Conn,
     cancel_token: Option<CancellationToken>,
-    query_timeout: Option<Duration>,
+    oceanbase_read_timeout_sql: Option<String>,
+    oceanbase_unlimited_timeout_sql: Option<String>,
+    statement_read_secs: Option<u64>,
+    statement_write_secs: Option<u64>,
+    db_type: Option<DatabaseType>,
     bare: bool,
     max_rows: Option<usize>,
     max_result_bytes: Option<usize>,
@@ -3933,16 +5199,37 @@ struct MysqlBatchConnection<'a> {
     diagnostic_trace_id: Option<&'a str>,
 }
 
+impl MysqlBatchConnection<'_> {
+    async fn apply_session_timeout(&mut self, timeout: Option<Duration>) -> Result<(), String> {
+        let sql =
+            if timeout.is_some() { &self.oceanbase_read_timeout_sql } else { &self.oceanbase_unlimited_timeout_sql };
+        set_oceanbase_mysql_session_timeout(self.conn, sql.as_deref()).await
+    }
+}
+
 impl MysqlBatchStatementExecutor for MysqlBatchConnection<'_> {
+    fn data_charset(&self) -> Option<db::mysql::MySqlDataCharset> {
+        self.data_charset
+    }
+
     fn table_data_preview(&self) -> bool {
         self.table_data_preview
     }
 
+    fn on_non_result_batch_fewer_results(&mut self) {
+        self.pool.record_multi_statement_batch_support(false);
+    }
+
     async fn execute_statement(&mut self, statement: &str) -> Result<Vec<db::mysql::MySqlQueryResult>, String> {
+        // Each statement owns its decision: reads may be cancelled, writes and
+        // schema changes may not.
+        let statement_timeout =
+            statement_server_budget(self.statement_read_secs, self.statement_write_secs, self.db_type, statement);
+        self.apply_session_timeout(statement_timeout).await?;
         wait_for_result_opt(
             self.cancel_token.clone(),
-            self.query_timeout,
-            db::mysql::execute_query_results_on_conn_with_limits(
+            statement_timeout,
+            db::mysql::execute_query_results_on_conn_with_limits_with_data_charset(
                 &mut *self.conn,
                 statement,
                 self.bare,
@@ -3951,6 +5238,7 @@ impl MysqlBatchStatementExecutor for MysqlBatchConnection<'_> {
                 self.result_key_columns,
                 self.dialect,
                 self.diagnostic_trace_id,
+                self.data_charset,
             ),
         )
         .await
@@ -3961,7 +5249,23 @@ impl MysqlBatchStatementExecutor for MysqlBatchConnection<'_> {
         statements: &[String],
         on_result: &mut (dyn FnMut(usize, &db::QueryResult) + Send),
     ) -> db::mysql::MySqlNonResultBatchOutcome {
-        let sql = statements.join(";\n");
+        let sql = mysql_non_result_batch_sql(statements);
+        // A pipelined batch is one wire round trip, so the whole batch shares a
+        // budget: if any statement in it is a write or schema change, none of them
+        // may be cancelled by the read deadline.
+        let statement_timeout =
+            if statements.iter().any(|statement| statement_outlives_read_timeout_budget(statement, self.db_type)) {
+                None
+            } else {
+                resolve_query_timeout(self.statement_read_secs)
+            };
+        if let Err(error) = self.apply_session_timeout(statement_timeout).await {
+            return db::mysql::MySqlNonResultBatchOutcome {
+                results: Vec::new(),
+                error: Some(error),
+                fewer_results_than_expected: false,
+            };
+        }
         let mut completed_results = Vec::with_capacity(statements.len());
         let mut record_result = |statement_index: usize, result: &db::QueryResult| {
             completed_results.push(result.clone());
@@ -3969,19 +5273,34 @@ impl MysqlBatchStatementExecutor for MysqlBatchConnection<'_> {
         };
         match wait_for_result_opt(
             self.cancel_token.clone(),
-            self.query_timeout,
+            statement_timeout,
             db::mysql::execute_non_result_batch_on_conn(&mut *self.conn, &sql, statements.len(), &mut record_result),
         )
         .await
         {
             Ok(outcome) => outcome,
-            Err(error) => db::mysql::MySqlNonResultBatchOutcome { results: completed_results, error: Some(error) },
+            Err(error) => db::mysql::MySqlNonResultBatchOutcome {
+                results: completed_results,
+                error: Some(error),
+                fewer_results_than_expected: false,
+            },
         }
     }
 }
 
 const MYSQL_MULTI_STATEMENT_BATCH_MAX_STATEMENTS: usize = 50;
 const MYSQL_MULTI_STATEMENT_BATCH_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Separates the statements of one pipelined MySQL packet.
+///
+/// The splitter keeps a trailing `--` or `#` comment as part of the statement
+/// it follows, so the `;` must start a new line. Otherwise it lands inside that
+/// comment and the server reads the next statement as a continuation (#14735).
+const MYSQL_NON_RESULT_BATCH_SEPARATOR: &str = "\n;\n";
+
+fn mysql_non_result_batch_sql(statements: &[String]) -> String {
+    statements.join(MYSQL_NON_RESULT_BATCH_SEPARATOR)
+}
 
 fn mysql_batch_pool_error_action(db_type: Option<DatabaseType>, error: &str) -> PoolErrorAction {
     if error == QUERY_CANCELED {
@@ -3999,6 +5318,32 @@ fn mysql_batch_backend_error(action: PoolErrorAction, error: &str) -> crate::bac
     } else {
         crate::backend_error::BackendError::from_legacy_backend(error)
     }
+}
+
+/// Whether a failed MySQL batch may be replayed once on a fresh connection.
+///
+/// A connection error does not prove the server missed a write, so only a
+/// batch that produced no successful result and consists entirely of ordinary
+/// reads is retried. This mirrors `query_pool_error_action` for the
+/// single-statement path; the batch path used to surface the stale-connection
+/// error directly after an idle proxy/server dropped the socket (#15668).
+fn should_retry_mysql_batch_after_connection_error(
+    db_type: Option<DatabaseType>,
+    statements: &[String],
+    results: &[ExecuteMultiResult],
+    canceled: bool,
+) -> bool {
+    if canceled || results.is_empty() || results.iter().any(|result| !result.execution_error) {
+        return false;
+    }
+    let Some(error) = results
+        .iter()
+        .find_map(|result| result.result.rows.first().and_then(|row| row.first()).and_then(|value| value.as_str()))
+    else {
+        return false;
+    };
+    mysql_batch_pool_error_action(db_type, error) == PoolErrorAction::ReconnectAndRetry
+        && statements.iter().all(|statement| !is_write_sql(statement))
 }
 
 fn mysql_non_result_batch_end(
@@ -4022,7 +5367,7 @@ fn mysql_non_result_batch_end(
         {
             break;
         }
-        let next_len = byte_len.saturating_add(statement.len()).saturating_add(2);
+        let next_len = byte_len.saturating_add(statement.len()).saturating_add(MYSQL_NON_RESULT_BATCH_SEPARATOR.len());
         if end > start && next_len > max_bytes {
             break;
         }
@@ -4038,6 +5383,21 @@ fn mysql_non_result_pipeline_enabled(
     mode: crate::connection::MysqlMode,
 ) -> bool {
     statement_count > 1 && !continue_on_error && mode == crate::connection::MysqlMode::Normal
+}
+
+fn mysql_statements_have_non_result_batch(statements: &[String], dialect: db::mysql::MySqlQueryDialect) -> bool {
+    let mut consecutive = 0usize;
+    for statement in statements {
+        if db::mysql::is_batchable_non_result_query(statement, dialect) {
+            consecutive += 1;
+            if consecutive >= 2 {
+                return true;
+            }
+        } else {
+            consecutive = 0;
+        }
+    }
+    false
 }
 
 async fn execute_mysql_batch_statements<E>(
@@ -4073,12 +5433,19 @@ where
             };
             let outcome =
                 executor.execute_non_result_batch(&statements[statement_index..batch_end], &mut report_result).await;
+            if outcome.fewer_results_than_expected {
+                executor.on_non_result_batch_fewer_results();
+            }
             let completed = outcome.results.len();
             for (offset, result) in outcome.results.into_iter().enumerate() {
                 results.push(ExecuteMultiResult::success_with_index(result, statement_index + offset));
             }
             if let Some(error) = outcome.error {
-                let action = mysql_batch_pool_error_action(db_type, &error);
+                let action = if outcome.fewer_results_than_expected {
+                    PoolErrorAction::Keep
+                } else {
+                    mysql_batch_pool_error_action(db_type, &error)
+                };
                 if completed >= batch_end - statement_index {
                     return (results, Some(action));
                 }
@@ -4119,11 +5486,12 @@ where
                     );
                 }
                 results.extend(statement_results.into_iter().map(|result| {
-                    ExecuteMultiResult::success_with_index_and_large_values(
+                    ExecuteMultiResult::success_with_index_and_large_values_and_charset(
                         result.result,
                         statement_index,
                         result.large_value_cells,
                         table_data_preview,
+                        executor.data_charset(),
                     )
                 }));
             }
@@ -4214,9 +5582,8 @@ fn decide_mysql_auto_commit_transaction(
     explicit_start_in_batch: bool,
     status: Option<db::mysql::MySqlSessionStatus>,
 ) -> MysqlAutoCommitDecision {
-    // A session or batch that turned auto-commit off opens its transactions
-    // implicitly, so the server status is the only signal for those.
-    let explicit_transaction = explicit_start_in_batch || status.is_some_and(|status| !status.autocommit);
+    // IN_TRANS also reports an explicit transaction while autocommit is on.
+    // Do not require a textual opener in the current batch to preserve it.
     let transaction_open = match status {
         Some(status) => status.in_transaction,
         // No usable status packet (the last statement ended with an ERR packet
@@ -4226,13 +5593,14 @@ fn decide_mysql_auto_commit_transaction(
     if !transaction_open {
         return MysqlAutoCommitDecision { preserve: false, rollback: MysqlAutoCommitRollback::None };
     }
-    if already_preserved || (allow_preserve && explicit_transaction) {
+    if already_preserved || allow_preserve {
         return MysqlAutoCommitDecision { preserve: true, rollback: MysqlAutoCommitRollback::None };
     }
-    // Distinguish who opened it: only a batch with its own `BEGIN` /
-    // `START TRANSACTION` is a user transaction; `autocommit = 0` opens
-    // transactions implicitly for every statement.
-    let rollback = if explicit_start_in_batch {
+    // An open transaction with autocommit on is explicit, including one
+    // started by a procedure or executable comment. With autocommit off,
+    // ordinary statements can open transactions implicitly instead.
+    let rollback = if explicit_start_in_batch || status.is_some_and(|status| status.in_transaction && status.autocommit)
+    {
         MysqlAutoCommitRollback::Explicit
     } else if status.is_some_and(|status| !status.autocommit) {
         MysqlAutoCommitRollback::SessionAutocommit
@@ -4260,6 +5628,25 @@ fn mysql_cleanup_rollback_is_noop(
     status_is_final
         && !explicit_start_in_batch
         && status.is_some_and(|status| !status.in_transaction && status.autocommit)
+}
+
+/// Message for a MySQL session that could not be settled after a statement.
+///
+/// The post-statement `ROLLBACK` runs on the same connection the statement just
+/// used, so when the server (or anything in between) closes the connection while
+/// the statement is still running, the rollback fails as well and the session
+/// looks unverifiable. Reporting only the rollback failure hid the error the
+/// user can act on (#15993).
+fn mysql_session_lost_message(statement_error: Option<&str>, rollback_error: &str) -> String {
+    match statement_error {
+        Some(statement_error) => format!(
+            "MYSQL_CLIENT_SESSION_LOST: {statement_error}. The MySQL session state could not be verified \
+             afterwards ({rollback_error}). The transaction outcome may be unknown."
+        ),
+        None => format!(
+            "MYSQL_CLIENT_SESSION_LOST: The MySQL session state could not be verified. The transaction outcome may be unknown: {rollback_error}"
+        ),
+    }
 }
 
 /// Type-erased entry point for [`settle_mysql_auto_commit_transaction`].
@@ -4304,10 +5691,14 @@ async fn settle_mysql_auto_commit_transaction(
 ) -> Result<MysqlAutoCommitTransaction, String> {
     let already_preserved = state.has_preserved_explicit_transaction(pool_key).await;
     let mut status = db::mysql::session_status_from_last_ok(conn);
-    if status.is_none() && (allow_preserve || already_preserved) {
+    if (!status_is_final || status.is_none()) && (allow_preserve || already_preserved) {
         // Only pay for the extra round trip when the answer can change the
         // outcome: without the opt-in the historical cleanup runs regardless.
-        status = db::mysql::ping_session_status_on_conn(conn).await.ok();
+        status = Some(
+            db::mysql::ping_session_status_on_conn(conn)
+                .await
+                .map_err(|error| format!("Unable to verify MySQL transaction state: {error:?}"))?,
+        );
     }
     let decision =
         decide_mysql_auto_commit_transaction(allow_preserve, already_preserved, explicit_start_in_batch, status);
@@ -4346,13 +5737,24 @@ async fn execute_multi_mysql(
 ) -> Result<Vec<ExecuteMultiResult>, String> {
     let trace_id = options.execution_id.as_deref().unwrap_or("none");
     let total_started_at = std::time::Instant::now();
-    let query_timeout = resolve_query_timeout(options.timeout_secs);
+    let (statement_read_secs, statement_write_secs) = {
+        let configs = state.configs.read().await;
+        let config = crate::connection::config_for_pool_key(pool_key, &configs);
+        (
+            options.timeout_secs.or_else(|| config.map(|config| config.query_timeout_secs)),
+            config.and_then(|config| config.effective_write_timeout_secs()),
+        )
+    };
+    // Checkout / catalog work keeps the read budget; each statement gets its own
+    // decision inside the batch executor.
+    let query_timeout = resolve_query_timeout(statement_read_secs);
     let operation_budget = operation_budget_for_pool_key(state, pool_key, query_timeout).await;
     let bare = mode == crate::connection::MysqlMode::Bare;
     let max_rows = options.max_rows;
     let max_result_bytes = options.max_result_bytes.filter(|value| *value > 0);
     let pipeline_non_result_statements =
-        mysql_non_result_pipeline_enabled(statements.len(), options.continue_on_error, mode);
+        mysql_non_result_pipeline_enabled(statements.len(), options.continue_on_error, mode)
+            && mysql_statements_have_non_result_batch(statements, dialect);
     let checkout_started_at = std::time::Instant::now();
     let mut conn = match db::mysql::get_conn_with_health_check_with_cancel(
         pool,
@@ -4373,7 +5775,12 @@ async fn execute_multi_mysql(
         }
     };
     let checkout_ms = checkout_started_at.elapsed().as_millis();
-    apply_oceanbase_mysql_session_timeout(state, pool_key, &mut conn, options.timeout_secs).await?;
+    apply_mysql_client_session_context(state, pool_key, pool, &mut conn, database).await?;
+    let (oceanbase_read_timeout_sql, oceanbase_unlimited_timeout_sql) = {
+        let configs = state.configs.read().await;
+        let config = crate::connection::config_for_pool_key(pool_key, &configs);
+        (oceanbase_mysql_session_timeout_sql(config, query_timeout), oceanbase_mysql_session_timeout_sql(config, None))
+    };
     let catalog_started_at = std::time::Instant::now();
     wait_for_result_opt(
         cancel_token.clone(),
@@ -4383,19 +5790,62 @@ async fn execute_multi_mysql(
     .await?;
     let catalog_ms = catalog_started_at.elapsed().as_millis();
     let pipeline_non_result_max_bytes = if pipeline_non_result_statements {
-        db::mysql::max_allowed_packet_on_conn(&mut conn)
-            .await
-            .ok()
-            .and_then(db::mysql::mysql_sql_statement_hard_limit)
-            .map(|limit| limit.min(MYSQL_MULTI_STATEMENT_BATCH_MAX_BYTES))
+        let multi_statement_supported = match pool.multi_statement_batch_support() {
+            db::mysql::MySqlMultiStatementBatchSupport::Supported => true,
+            db::mysql::MySqlMultiStatementBatchSupport::Unsupported => false,
+            db::mysql::MySqlMultiStatementBatchSupport::Unknown => {
+                if is_canceled(&cancel_token) {
+                    return Ok(vec![ExecuteMultiResult::execution_error(error_query_result(canceled_error()))]);
+                }
+                match wait_for_result_opt(cancel_token.clone(), query_timeout, async {
+                    Ok::<_, String>(db::mysql::probe_non_result_batch_support_on_conn(&mut conn).await)
+                })
+                .await
+                {
+                    Ok(db::mysql::MySqlMultiStatementProbe::Supported) => {
+                        pool.record_multi_statement_batch_support(true);
+                        true
+                    }
+                    Ok(db::mysql::MySqlMultiStatementProbe::Unsupported) => {
+                        log::info!(
+                            "[query][mysql-batch] trace_id={} disabling multi-statement DML pipelining after probe returned unsupported",
+                            trace_id
+                        );
+                        pool.record_multi_statement_batch_support(false);
+                        false
+                    }
+                    Ok(db::mysql::MySqlMultiStatementProbe::Inconclusive) => false,
+                    Err(error) => {
+                        let _ = tokio::time::timeout(Duration::from_secs(5), conn.disconnect()).await;
+                        state.remove_pool_by_key(pool_key).await;
+                        return Ok(vec![ExecuteMultiResult::execution_error(error_query_result(error))]);
+                    }
+                }
+            }
+        };
+        if multi_statement_supported {
+            db::mysql::max_allowed_packet_on_conn(&mut conn)
+                .await
+                .ok()
+                .and_then(db::mysql::mysql_sql_statement_hard_limit)
+                .map(|limit| limit.min(MYSQL_MULTI_STATEMENT_BATCH_MAX_BYTES))
+        } else {
+            None
+        }
     } else {
         None
     };
 
     let mut executor = MysqlBatchConnection {
+        pool,
+        data_charset: pool.data_charset(),
         conn: &mut conn,
         cancel_token: cancel_token.clone(),
-        query_timeout,
+        oceanbase_read_timeout_sql,
+        oceanbase_unlimited_timeout_sql,
+        statement_read_secs,
+        statement_write_secs,
+        db_type,
         bare,
         max_rows,
         max_result_bytes,
@@ -4483,7 +5933,9 @@ async fn execute_multi_mysql(
                 log::warn!("[query][mysql-batch] trace_id={} open_txn_rollback_failed error={}", trace_id, error);
                 let _ = tokio::time::timeout(Duration::from_secs(5), conn.disconnect()).await;
                 state.remove_pool_by_key(pool_key).await;
-                return Ok(results);
+                let statement_error =
+                    results.iter().find_map(|item| item.error.as_ref().map(|e| e.detail().unwrap_or_else(|| e.code())));
+                return Err(mysql_session_lost_message(statement_error, &error));
             }
         }
     }
@@ -4510,8 +5962,10 @@ fn error_query_result(message: String) -> db::QueryResult {
     db::QueryResult {
         columns: vec!["Error".to_string()],
         column_types: Vec::new(),
+        deferred_large_value_cells: Vec::new(),
         column_sortables: vec![],
         spatial_columns: vec![],
+        raw_key_cells: Vec::new(),
         spatial_values: vec![],
         rows: vec![vec![serde_json::Value::String(message)]],
         affected_rows: 0,
@@ -4530,8 +5984,10 @@ fn empty_query_result(execution_time_ms: u128) -> db::QueryResult {
     db::QueryResult {
         columns: vec![],
         column_types: Vec::new(),
+        deferred_large_value_cells: Vec::new(),
         column_sortables: vec![],
         spatial_columns: vec![],
+        raw_key_cells: Vec::new(),
         spatial_values: vec![],
         rows: vec![],
         affected_rows: 0,
@@ -4564,7 +6020,14 @@ async fn execute_multi_sqlserver(
     check_read_only_for_connection_multi(state, pool_key, &batches).await?;
     let mut all_results = Vec::new();
     let max_rows = options.max_rows;
-    let query_timeout = resolve_query_timeout(options.timeout_secs);
+    let (statement_read_secs, statement_write_secs) = {
+        let configs = state.configs.read().await;
+        let config = crate::connection::config_for_pool_key(pool_key, &configs);
+        (
+            options.timeout_secs.or_else(|| config.map(|config| config.query_timeout_secs)),
+            config.and_then(|config| config.effective_write_timeout_secs()),
+        )
+    };
     let execution_mode = options.execution_mode;
 
     for batch in &batches {
@@ -4585,8 +6048,10 @@ async fn execute_multi_sqlserver(
             _ => return Err("Expected SQL Server connection".to_string()),
         };
 
+        let batch_timeout =
+            statement_server_budget(statement_read_secs, statement_write_secs, Some(DatabaseType::SqlServer), batch);
         let (mut client_guard, lock_wait_ms) =
-            match lock_shared_client_with_wait(&client, cancel_token.clone(), query_timeout).await {
+            match lock_shared_client_with_wait(&client, cancel_token.clone(), batch_timeout).await {
                 Ok(value) => value,
                 Err(err) => {
                     all_results.push(ExecuteMultiResult::execution_error_with_backend(
@@ -4610,16 +6075,35 @@ async fn execute_multi_sqlserver(
 
         let execution_sql =
             sql_for_execution_context_with_identifier_quote(Some(DatabaseType::SqlServer), batch, schema, Some("["));
+        // Only a single-statement batch can abandon its stream early: a real
+        // multi-statement script must keep draining so the later statements
+        // still produce their own results. Session-pinned tabs keep draining
+        // because the pooled connection carries their temporary objects.
+        let stop_at_row_limit = batches.len() == 1
+            && max_rows.is_some()
+            && options.client_session_id.is_none()
+            && !options.use_transaction.unwrap_or(false);
         let execution = async {
             if execution_mode == QueryExecutionMode::Simple {
                 db::sqlserver::execute_simple_batch_with_max_rows_metadata(&mut client_guard, &execution_sql, max_rows)
                     .await
+            } else if stop_at_row_limit {
+                db::sqlserver::execute_batch_with_max_rows_metadata_stopping(
+                    &mut client_guard,
+                    &execution_sql,
+                    max_rows,
+                )
+                .await
             } else {
                 db::sqlserver::execute_batch_with_max_rows_metadata(&mut client_guard, &execution_sql, max_rows).await
             }
         };
-        let result = wait_for_result_opt(cancel_token.clone(), query_timeout, execution).await;
+        let result = wait_for_result_opt(cancel_token.clone(), batch_timeout, execution).await;
+        let abandoned = client_guard.take_abandoned_after_row_limit();
         drop(client_guard);
+        if abandoned {
+            state.remove_pool_by_key(pool_key).await;
+        }
 
         match result {
             Ok(results) => all_results.extend(sqlserver_batch_results(results).into_iter().map(|mut item| {
@@ -4669,11 +6153,8 @@ pub async fn execute_statements(
     timeout_secs: Option<u64>,
 ) -> Result<db::QueryResult, String> {
     let db_type = connection_database_type(state, connection_id).await;
-    let invalidate = statements.iter().any(|sql| crate::object_cache::sql_may_change_object_metadata(sql, db_type));
     let result = execute_statements_inner(state, connection_id, database, statements, schema, timeout_secs).await;
-    if invalidate {
-        crate::object_cache::invalidate_connection_object_cache(&state.storage, connection_id).await;
-    }
+    crate::object_cache::invalidate_for_statements(&state.storage, connection_id, statements, db_type).await;
     result
 }
 
@@ -4719,10 +6200,7 @@ pub async fn execute_statements_with_transaction_option(
         )
         .await
         .map_err(|error| error.into_legacy_string())?;
-        let invalidate = statements.iter().any(|sql| crate::object_cache::sql_may_change_object_metadata(sql, db_type));
-        if invalidate {
-            crate::object_cache::invalidate_connection_object_cache(&state.storage, connection_id).await;
-        }
+        crate::object_cache::invalidate_for_statements(&state.storage, connection_id, statements, db_type).await;
         return Ok(result);
     }
     execute_statements(state, connection_id, database, statements, schema, timeout_secs).await
@@ -4859,7 +6337,14 @@ async fn execute_statements_inner(
         };
         let mut client = client.lock().await;
         let database = if database.trim().is_empty() { None } else { Some(database) };
-        let result = execute_multi_agent(&mut client, database, statements, execution_schema, timeout_secs).await;
+        // A batch that contains a write or a schema change owns its runtime, so
+        // the read budget is not forwarded to the agent either.
+        let agent_timeout_secs = if statements.iter().any(|sql| statement_outlives_read_timeout_budget(sql, db_type)) {
+            Some(0)
+        } else {
+            timeout_secs
+        };
+        let result = execute_multi_agent(&mut client, database, statements, execution_schema, agent_timeout_secs).await;
         drop(client);
         match result {
             Ok(result) => return Ok(db::QueryResult { execution_time_ms: start.elapsed().as_millis(), ..result }),
@@ -4925,8 +6410,10 @@ async fn execute_statements_inner(
     Ok(db::QueryResult {
         columns: vec![],
         column_types: Vec::new(),
+        deferred_large_value_cells: Vec::new(),
         column_sortables: vec![],
         spatial_columns: vec![],
+        raw_key_cells: Vec::new(),
         spatial_values: vec![],
         rows: vec![],
         affected_rows: total_affected,
@@ -5113,23 +6600,11 @@ pub async fn execute_schema_diff_deploy(
     let now = chrono::Utc::now().to_rfc3339();
     let db_type = connection_database_type(state, connection_id).await;
 
-    // openGauss A-mode deploy scripts may contain CREATE PACKAGE … / blocks
-    // that must stay intact. Probe the database compatibility mode when a pool
-    // is available; on failure fall back to the plain openGauss splitter.
-    let compatibility_mode = if db_type == Some(DatabaseType::OpenGauss) {
-        let pool = match state
-            .get_or_create_pool(connection_id, if database.is_empty() { None } else { Some(database) })
-            .await
-        {
-            Ok(pool_key) => match state.pool_handle(&pool_key).await {
-                Some(PoolKind::Postgres(pool)) => Some(pool),
-                _ => None,
-            },
+    // Resolve the live session mode, not the potentially stale saved UI metadata.
+    let compatibility_mode = if matches!(db_type, Some(DatabaseType::OpenGauss | DatabaseType::Kingbase)) {
+        match state.get_or_create_pool(connection_id, if database.is_empty() { None } else { Some(database) }).await {
+            Ok(pool_key) => connection_sql_compatibility_mode(state, &pool_key, db_type).await,
             Err(_) => None,
-        };
-        match pool {
-            Some(pool) => db::postgres::opengauss_compatibility_mode(&pool).await.ok().flatten(),
-            None => None,
         }
     } else {
         None
@@ -5283,9 +6758,13 @@ pub async fn execute_statements_in_transaction(
     schema: Option<&str>,
     catalog: Option<&str>,
 ) -> Result<db::QueryResult, String> {
-    execute_statements_in_transaction_typed(state, connection_id, database, statements, schema, catalog, None)
-        .await
-        .map_err(QueryExecutionError::into_legacy_string)
+    let result =
+        execute_statements_in_transaction_typed(state, connection_id, database, statements, schema, catalog, None)
+            .await
+            .map_err(QueryExecutionError::into_legacy_string)?;
+    let db_type = connection_database_type(state, connection_id).await;
+    crate::object_cache::invalidate_for_statements(&state.storage, connection_id, statements, db_type).await;
+    Ok(result)
 }
 
 /// Execute multiple SQL statements transactionally while retaining typed failures.
@@ -5363,6 +6842,12 @@ pub async fn execute_statements_in_transaction_on_pool_typed(
     let mysql_catalog_dialect = connection_mysql_catalog_dialect(state, connection_id).await;
     let mut operation_budget = configured_operation_budget_for_pool_key(state, pool_key).await;
     apply_query_timeout_override(&mut operation_budget, timeout_secs);
+    // These statements share one transaction outcome. A read deadline in a
+    // mixed transaction must not roll back writes that already completed.
+    let statement_db_type = connection_statement_split_database_type(state, connection_id).await.or(db_type);
+    if statements.iter().any(|sql| statement_outlives_read_timeout_budget(sql, statement_db_type)) {
+        operation_budget.query_timeout = None;
+    }
 
     // This is the single capability model for explicit batch transactions.
     // Do not add a backend here unless its execution path keeps every statement
@@ -5511,6 +6996,7 @@ async fn exec_tx_pg_inner(
     let mut client = db::postgres::checkout_postgres_client(&pool, None, budget.checkout_timeout)
         .await
         .map_err(|e| format!("Failed to acquire connection: {}", e))?;
+    let schema = db::postgres::normalize_postgres_schema_context(schema);
     let had_schema = schema.is_some();
     if let Some(s) = schema {
         db::postgres::set_postgres_search_path(
@@ -5542,8 +7028,10 @@ async fn exec_tx_pg_inner(
         (Ok(total_affected), Ok(_)) => Ok(db::QueryResult {
             columns: vec![],
             column_types: Vec::new(),
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![],
             spatial_columns: vec![],
+            raw_key_cells: Vec::new(),
             spatial_values: vec![],
             rows: vec![],
             affected_rows: total_affected,
@@ -5615,7 +7103,7 @@ async fn exec_tx_mysql_inner(
     database: &str,
 ) -> Result<db::QueryResult, String> {
     let mut conn = db::mysql::get_conn_with_health_check_with_timeout(&pool, budget.checkout_timeout).await?;
-    apply_oceanbase_mysql_session_timeout(state, pool_key, &mut conn, None).await?;
+    apply_oceanbase_mysql_session_timeout(state, pool_key, &mut conn, budget.query_timeout).await?;
     db::mysql::apply_catalog_database_context(&mut conn, catalog_dialect, catalog, database).await?;
     mysql_query_drop_with_timeout(
         &mut conn,
@@ -5639,8 +7127,10 @@ async fn exec_tx_mysql_inner(
     Ok(db::QueryResult {
         columns: vec![],
         column_types: Vec::new(),
+        deferred_large_value_cells: Vec::new(),
         column_sortables: vec![],
         spatial_columns: vec![],
+        raw_key_cells: Vec::new(),
         spatial_values: vec![],
         rows: vec![],
         affected_rows: total_affected,
@@ -5836,8 +7326,10 @@ async fn exec_tx_sqlite_inner(
                     conn.execute_batch("COMMIT").map_err(|e| format!("COMMIT failed: {}", e)).map(|_| db::QueryResult {
                         columns: vec![],
                         column_types: Vec::new(),
+                        deferred_large_value_cells: Vec::new(),
                         column_sortables: vec![],
                         spatial_columns: vec![],
+                        raw_key_cells: Vec::new(),
                         spatial_values: vec![],
                         rows: vec![],
                         affected_rows: total_affected,
@@ -5970,8 +7462,10 @@ async fn exec_tx_explicit_inner(
     Ok(db::QueryResult {
         columns: vec![],
         column_types: Vec::new(),
+        deferred_large_value_cells: Vec::new(),
         column_sortables: vec![],
         spatial_columns: vec![],
+        raw_key_cells: Vec::new(),
         spatial_values: vec![],
         rows: vec![],
         affected_rows: total_affected,
@@ -6041,20 +7535,45 @@ fn postgres_transaction_begin_sql(consistent_snapshot: bool) -> &'static str {
     }
 }
 
-fn mysql_transaction_begin_sql_candidates(consistent_snapshot: bool) -> &'static [&'static str] {
-    if consistent_snapshot {
+fn mysql_transaction_begin_sql_candidates(
+    consistent_snapshot: bool,
+    catalog_dialect: Option<db::mysql::MySqlCatalogDialect>,
+) -> &'static [&'static str] {
+    if !consistent_snapshot {
+        return &["START TRANSACTION"];
+    }
+    // Doris parses BEGIN with its own ANTLR grammar. `WITH CONSISTENT SNAPSHOT`
+    // is accepted, but neither the `, READ ONLY` clause nor a standalone
+    // `READ ONLY` / `READ WRITE` is, so the plain MySQL forms always fail with
+    // ER_UNKNOWN_ERROR 1105 (`mismatched input ',' ...`, `mismatched input
+    // 'READ' ...`). Verified against Doris 4.0.7
+    // (`doris-4.0.7-rc02-35854e7e92a`, server version 5.7.99). Doris opens
+    // repeatable-read transactions by default, so the short form still gives a
+    // database export the consistent snapshot it needs; `START TRANSACTION` is
+    // kept only as a last-resort fallback.
+    if matches!(catalog_dialect, Some(db::mysql::MySqlCatalogDialect::Doris)) {
+        &["START TRANSACTION WITH CONSISTENT SNAPSHOT", "START TRANSACTION"]
+    } else {
         &[
             "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
             "START TRANSACTION WITH CONSISTENT SNAPSHOT",
             "START TRANSACTION",
         ]
-    } else {
-        &["START TRANSACTION"]
     }
 }
 
-fn mysql_transaction_isolation_sql(consistent_snapshot: bool) -> Option<&'static str> {
-    consistent_snapshot.then_some("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+fn mysql_transaction_isolation_sql(
+    consistent_snapshot: bool,
+    catalog_dialect: Option<db::mysql::MySqlCatalogDialect>,
+) -> Option<&'static str> {
+    // Doris rejects `SET TRANSACTION ISOLATION LEVEL ...` with the same parser
+    // error class and silently no-ops `SET TRANSACTION READ ONLY`, while its
+    // transactions already start at REPEATABLE-READ, so the pre-BEGIN statement
+    // is both useless and fatal there.
+    if !consistent_snapshot || matches!(catalog_dialect, Some(db::mysql::MySqlCatalogDialect::Doris)) {
+        return None;
+    }
+    Some("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
 }
 
 fn mysql_error_is_syntax_error(error: &mysql_async::Error) -> bool {
@@ -6065,9 +7584,24 @@ fn mysql_error_is_syntax_error(error: &mysql_async::Error) -> bool {
         // diagnostic instead of MySQL's ER_PARSE_ERROR (1064).  Only treat
         // diagnostics that clearly identify a syntax/parser failure as
         // retryable; generic 1105 errors may indicate a real server failure.
+        //
+        // Two Doris grammar flavours are in the wild, so match both:
+        //   - older/rewritten: `Syntax error in line 1: ... ^ Encountered: X Expected: Y`
+        //   - Doris 4.x (raw ANTLR): `mismatched input ',' expecting {<EOF>, ';'}(line 1, pos 42)`
         mysql_async::Error::Server(server_error) if server_error.code == 1105 => {
             let message = server_error.message.to_ascii_lowercase();
-            message.contains("syntax error") && (message.contains("encountered:") || message.contains("expected"))
+            let classic_parser_diagnostic =
+                message.contains("syntax error") && (message.contains("encountered:") || message.contains("expected"));
+            let antlr_parser_diagnostic = message.contains("mismatched input")
+                || message.contains("extraneous input")
+                || message.contains("no viable alternative")
+                || message.contains("token recognition error");
+            // `errCode = 2` is Doris' internal ANALYSIS_ERROR code; the parser
+            // diagnostics above are the discriminator, this is a secondary guard
+            // so an unrelated 1105 failure carrying the same marker stays fatal.
+            let doris_analysis_error = message.contains("errcode = 2");
+            classic_parser_diagnostic
+                || (antlr_parser_diagnostic && (doris_analysis_error || message.contains("expecting")))
         }
         // PolarDB-X exposes parser failures such as PXC-4500 / ERR_PARSER
         // through the generic MySQL protocol ERR_HANDLE_DATA code (3009).
@@ -6080,18 +7614,21 @@ fn mysql_error_is_syntax_error(error: &mysql_async::Error) -> bool {
 }
 
 /// Compute per-execution-statement proven-read-only markers for the sticky
-/// manual-transaction UX (#7122 Oracle, #9018 MySQL/PostgreSQL, ... GaussDB).
-/// The user-facing classification SQL is split with the same dialect-aware
-/// splitter as the execution SQL and paired by count/position; any mismatch is
+/// manual-transaction UX (#7122 Oracle, #9018 MySQL/PostgreSQL, ... GaussDB,
+/// #15251 Dameng). The user-facing classification SQL is split with the same
+/// dialect-aware splitter as the execution SQL — including the connection's
+/// compatibility mode, which is what a Kingbase or openGauss connection is
+/// actually split with — and paired by count/position; any mismatch is
 /// fail-closed (no markers). Oracle/OceanBase-Oracle reach the same AST proof as
 /// the PostgreSQL family through `is_oracle_proven_read_only_statement`, which
-/// keeps the Oracle-specific lexical guard rails (see `sql_risk`); MySQL and the
-/// PostgreSQL family use the strict `sql_risk` proof directly; every other
-/// dialect is unproven.
+/// keeps the Oracle-specific lexical guard rails (see `sql_risk`); MySQL, the
+/// PostgreSQL family and Dameng use the strict `sql_risk` proof directly; every
+/// other dialect is unproven.
 fn classify_manual_transaction_statements(
     database_type: Option<DatabaseType>,
     execution_statement_count: usize,
     classification_sql: Option<&str>,
+    compatibility_mode: Option<&str>,
 ) -> Vec<bool> {
     let Some(database_type) = database_type.filter(|database_type| {
         matches!(
@@ -6102,6 +7639,8 @@ fn classify_manual_transaction_statements(
                 | DatabaseType::Postgres
                 | DatabaseType::Gaussdb
                 | DatabaseType::OpenGauss
+                | DatabaseType::Kingbase
+                | DatabaseType::Dameng
         )
     }) else {
         return Vec::new();
@@ -6109,7 +7648,11 @@ fn classify_manual_transaction_statements(
     let Some(classification_sql) = classification_sql else {
         return Vec::new();
     };
-    let user_statements = crate::sql::split_sql_statements_for_database(classification_sql, database_type);
+    let user_statements = crate::sql::split_sql_statements_for_database_with_compatibility(
+        classification_sql,
+        database_type,
+        compatibility_mode,
+    );
     let paired = user_statements.len() == execution_statement_count && !user_statements.is_empty();
     if !paired {
         return Vec::new();
@@ -6117,7 +7660,12 @@ fn classify_manual_transaction_statements(
     user_statements
         .iter()
         .map(|statement| match database_type {
-            DatabaseType::Mysql | DatabaseType::Postgres | DatabaseType::Gaussdb | DatabaseType::OpenGauss => {
+            DatabaseType::Mysql
+            | DatabaseType::Postgres
+            | DatabaseType::Gaussdb
+            | DatabaseType::OpenGauss
+            | DatabaseType::Kingbase
+            | DatabaseType::Dameng => {
                 crate::sql_risk::prove_read_only_for_database(statement, database_type)
                     == crate::sql_risk::ReadProof::ProvenReadOnly
             }
@@ -6134,6 +7682,7 @@ async fn begin_transaction_session(
     catalog: Option<&str>,
     consistent_snapshot: bool,
 ) -> Result<String, String> {
+    let schema = normalize_execution_schema(schema);
     if !consistent_snapshot && connection_database_type(state, connection_id).await == Some(DatabaseType::SqlServer) {
         return sqlserver_manual_transaction::begin(state, connection_id, database, schema, catalog).await;
     }
@@ -6161,6 +7710,10 @@ async fn begin_transaction_session(
             _ => return Err("Manual transaction is not supported for this database type".to_string()),
         }
     }; // connections lock released here
+    let mysql_data_charset = match &pool_handle {
+        TxnPoolHandle::Mysql(pool) => pool.data_charset(),
+        _ => None,
+    };
 
     let (txn_conn, pool_key) = match pool_handle {
         TxnPoolHandle::Postgres(pg_pool) => {
@@ -6182,11 +7735,11 @@ async fn begin_transaction_session(
         TxnPoolHandle::Mysql(mysql_pool) => {
             let mut conn = mysql_pool.get_conn().await.map_err(|e| format!("Failed to get MySQL connection: {e}"))?;
             db::mysql::apply_catalog_database_context(&mut conn, mysql_catalog_dialect, catalog, database).await?;
-            if let Some(isolation_sql) = mysql_transaction_isolation_sql(consistent_snapshot) {
+            if let Some(isolation_sql) = mysql_transaction_isolation_sql(consistent_snapshot, mysql_catalog_dialect) {
                 conn.query_drop(isolation_sql).await.map_err(|e| format!("SET TRANSACTION failed: {e}"))?;
             }
             let mut syntax_errors = Vec::new();
-            for begin_sql in mysql_transaction_begin_sql_candidates(consistent_snapshot) {
+            for begin_sql in mysql_transaction_begin_sql_candidates(consistent_snapshot, mysql_catalog_dialect) {
                 match conn.query_drop(*begin_sql).await {
                     Ok(()) => {
                         syntax_errors.clear();
@@ -6295,10 +7848,12 @@ async fn begin_transaction_session(
 
     let txn_session_id = uuid::Uuid::new_v4().to_string();
     let session = TransactionSession {
+        mysql_data_charset,
         sqlserver: None,
         connection: Arc::new(tokio::sync::Mutex::new(txn_conn)),
         pool_key: pool_key.clone(),
         last_activity: std::time::Instant::now(),
+        idle_timeout: manual_transaction_idle_timeout(state, connection_id).await,
         busy: false,
         snapshot_rotation_safe: !consistent_snapshot,
         connection_id: connection_id.to_string(),
@@ -6319,15 +7874,54 @@ async fn begin_transaction_session(
 }
 
 pub struct ManualTransactionKeepAlive {
-    task: tokio::task::JoinHandle<()>,
+    /// Asks the keep-alive task to stop. The task is never aborted: aborting it
+    /// while a ping is in flight would cancel a request/response exchange half
+    /// way and leave the held connection out of sync with the server.
+    stop: Arc<tokio::sync::Notify>,
     sessions: Arc<tokio::sync::RwLock<std::collections::HashMap<String, TransactionSession>>>,
     txn_session_id: String,
 }
 
 impl Drop for ManualTransactionKeepAlive {
     fn drop(&mut self) {
-        self.task.abort();
+        // `notify_one` stores a permit when the task is not waiting yet, so the
+        // stop request is not lost while a ping is still running.
+        self.stop.notify_one();
         spawn_txn_idle_watcher_for_sessions(Arc::clone(&self.sessions), self.txn_session_id.clone());
+    }
+}
+
+/// Refresh cadence for a kept-alive session. It must stay well inside the
+/// session's own idle window for every configurable timeout: the minimum
+/// window is 30s, so a fixed 30s tick races the idle watcher and the session
+/// can expire while the guard is held.
+fn manual_transaction_keepalive_interval(idle_timeout: Duration) -> Duration {
+    (idle_timeout / 3).clamp(Duration::from_millis(10), Duration::from_secs(30))
+}
+
+/// Best-effort warm-up for a kept-alive session's held connection. Refreshing
+/// `last_activity` only convinces DBX's own idle watcher; a remote server or
+/// middlebox can still drop the idle physical connection while an export
+/// spends minutes on metadata, and the next stream then fails on a dead
+/// connection. A ping keeps the connection warm without touching the
+/// transaction snapshot. Failures are ignored: the next real operation
+/// surfaces the connection error itself.
+///
+/// The ping must run to completion. Dropping it half way (for example behind a
+/// timeout) abandons a request/response exchange on the held connection: the
+/// MySQL driver then marks the connection disconnected and a late reply could be
+/// read as the answer to the next command. A connection that never answers is
+/// already unusable for the export itself, so there is nothing to gain by
+/// cancelling.
+async fn ping_manual_txn_connection(conn: &mut TxnConnection) {
+    match conn {
+        TxnConnection::Mysql(Some(conn)) => {
+            let _ = conn.ping().await;
+        }
+        TxnConnection::Postgres(conn) => {
+            let _ = conn.execute_typed("SELECT 1", &[]).await;
+        }
+        _ => {}
     }
 }
 
@@ -6338,40 +7932,90 @@ pub async fn keep_manual_transaction_alive(
     state: &AppState,
     txn_session_id: &str,
 ) -> Result<ManualTransactionKeepAlive, String> {
-    {
+    let idle_timeout = {
         let mut sessions = state.transaction_sessions.write().await;
         let session =
             sessions.get_mut(txn_session_id).ok_or_else(|| MANUAL_TRANSACTION_SESSION_NOT_FOUND_ERROR.to_string())?;
         if !session.busy {
             session.last_activity = std::time::Instant::now();
         }
-    }
+        session.idle_timeout
+    };
 
     let sessions = Arc::clone(&state.transaction_sessions);
     let keep_alive_sessions = Arc::clone(&sessions);
     let txn_session_id = txn_session_id.to_string();
     let keep_alive_txn_session_id = txn_session_id.clone();
-    let task = tokio::spawn(async move {
-        const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+    let interval = manual_transaction_keepalive_interval(idle_timeout);
+    let stop = Arc::new(tokio::sync::Notify::new());
+    let task_stop = Arc::clone(&stop);
+    tokio::spawn(async move {
         loop {
-            tokio::time::sleep(KEEPALIVE_INTERVAL).await;
-            let should_continue = {
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = task_stop.notified() => break,
+            }
+            let ping_connection = {
                 let mut guard = sessions.write().await;
                 if let Some(session) = guard.get_mut(&keep_alive_txn_session_id) {
-                    if !session.busy {
+                    if session.busy {
+                        None
+                    } else {
                         session.last_activity = std::time::Instant::now();
+                        Some(Arc::clone(&session.connection))
                     }
-                    true
                 } else {
-                    false
+                    break;
                 }
             };
-            if !should_continue {
-                break;
+            if let Some(connection) = ping_connection {
+                // `try_lock`: a stream that claimed the session after the
+                // busy check owns the connection; skip this tick instead of
+                // queueing behind the whole stream.
+                if let Ok(mut conn) = connection.try_lock() {
+                    ping_manual_txn_connection(&mut conn).await;
+                }
             }
         }
     });
-    Ok(ManualTransactionKeepAlive { task, sessions: keep_alive_sessions, txn_session_id })
+    Ok(ManualTransactionKeepAlive { stop, sessions: keep_alive_sessions, txn_session_id })
+}
+
+/// Clears a manual transaction session's `busy` flag when the execution that
+/// claimed it goes away without reaching its own cleanup: the command future was
+/// dropped (frontend cancelled the invoke, the window reloaded) or a driver
+/// panicked. Without it the session stays busy forever and every later run fails
+/// with "Transaction session is already executing" until a new window is opened
+/// (#14184). Normal paths already clear the flag themselves; the guard is a
+/// best-effort `try_write` fallback for exactly the exits nobody owns.
+struct ManualTransactionBusyGuard<'a> {
+    state: &'a AppState,
+    txn_session_id: &'a str,
+}
+
+impl<'a> ManualTransactionBusyGuard<'a> {
+    fn new(state: &'a AppState, txn_session_id: &'a str) -> Self {
+        Self { state, txn_session_id }
+    }
+}
+
+impl Drop for ManualTransactionBusyGuard<'_> {
+    fn drop(&mut self) {
+        // A dropped future cannot await, so retry the non-blocking lock briefly
+        // instead of leaving the session wedged when a poller happens to hold it.
+        for _ in 0..100 {
+            if let Ok(mut sessions) = self.state.transaction_sessions.try_write() {
+                if let Some(session) = sessions.get_mut(self.txn_session_id) {
+                    if session.busy {
+                        session.busy = false;
+                        session.last_activity = std::time::Instant::now();
+                    }
+                }
+                return;
+            }
+            std::thread::yield_now();
+        }
+    }
 }
 
 /// Execute SQL within an existing manual transaction session.
@@ -6397,6 +8041,7 @@ pub async fn execute_in_manual_transaction(
 
 #[derive(Clone, Debug, Default)]
 pub struct ManualTransactionExecutionOptions {
+    pub defer_lobs: bool,
     pub bound_statements: Option<Vec<dbx_types::types::BlobBoundStatement>>,
     pub max_rows: Option<usize>,
     pub table_data_preview: bool,
@@ -6410,6 +8055,7 @@ pub struct ManualTransactionExecutionOptions {
     /// read-preserving rewrites (hidden primary keys, sort wrappers,
     /// pagination) do not change toolbar semantics. Fail-closed on mismatch.
     pub classification_sql: Option<String>,
+    pub report_compilation_errors: bool,
 }
 
 pub async fn execute_in_manual_transaction_with_options(
@@ -6426,19 +8072,21 @@ pub async fn execute_in_manual_transaction_with_options(
         }
         return sqlserver_manual_transaction::execute(state, txn_session_id, sql, database, schema, options).await;
     }
-    const TXN_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(MANUAL_TRANSACTION_IDLE_TIMEOUT_SECS);
-
     // Resolve statements and validate before taking the per-session connection
     // lock. The session stays visible in the map so close/disconnect cleanup can
     // remove it and roll back once the current DB operation releases the lock.
-    let (pool_key, connection_id) = {
+    let (pool_key, connection_id, mysql_data_charset) = {
         let sessions = state.transaction_sessions.read().await;
         let session = sessions.get(txn_session_id).ok_or(MANUAL_TRANSACTION_SESSION_NOT_FOUND_ERROR)?;
-        (session.pool_key.clone(), session.connection_id.clone())
+        (session.pool_key.clone(), session.connection_id.clone(), session.mysql_data_charset)
     };
 
     let db_type = connection_database_type(state, &connection_id).await;
     let compatibility_mode = connection_sql_compatibility_mode(state, &pool_key, db_type).await;
+    // Split with the connection's statement-splitting dialect, not its routing
+    // `db_type`: a JDBC SQL Server connection keeps control-flow batches whole
+    // (#13514) while still executing through the generic external-driver path.
+    let split_db_type = connection_statement_split_database_type(state, &connection_id).await;
     let statements = if let Some(bound) = options.bound_statements.as_ref() {
         if db_type != Some(DatabaseType::OceanbaseOracle) {
             return Err("Bound BLOB saves are only supported for OceanBase Oracle.".into());
@@ -6450,12 +8098,12 @@ pub async fn execute_in_manual_transaction_with_options(
         dbx_types::types::validate_blob_bound_statements(&previews, bound)?;
         previews
     } else {
-        db_type.map_or_else(
+        split_db_type.map_or_else(
             || split_sql_statements(sql),
-            |db_type| {
+            |split_db_type| {
                 crate::sql::split_sql_statements_for_database_with_compatibility(
                     sql,
-                    db_type,
+                    split_db_type,
                     compatibility_mode.as_deref(),
                 )
             },
@@ -6479,6 +8127,8 @@ pub async fn execute_in_manual_transaction_with_options(
                     | DatabaseType::Postgres
                     | DatabaseType::Gaussdb
                     | DatabaseType::OpenGauss
+                    | DatabaseType::Kingbase
+                    | DatabaseType::Dameng
             )
         ) {
             result = result.with_manual_transaction_no_statement();
@@ -6522,8 +8172,12 @@ pub async fn execute_in_manual_transaction_with_options(
         }
     }
 
-    let classification: Vec<bool> =
-        classify_manual_transaction_statements(db_type, statements.len(), options.classification_sql.as_deref());
+    let classification: Vec<bool> = classify_manual_transaction_statements(
+        db_type,
+        statements.len(),
+        options.classification_sql.as_deref(),
+        compatibility_mode.as_deref(),
+    );
 
     let connection = {
         let mut sessions = state.transaction_sessions.write().await;
@@ -6533,7 +8187,7 @@ pub async fn execute_in_manual_transaction_with_options(
         if session.busy {
             return Err("Transaction session is already executing".to_string());
         }
-        if session.last_activity.elapsed() > TXN_IDLE_TIMEOUT {
+        if session.last_activity.elapsed() > session.idle_timeout {
             let session = sessions.remove(txn_session_id).expect("session exists");
             Some(session)
         } else {
@@ -6550,6 +8204,12 @@ pub async fn execute_in_manual_transaction_with_options(
         release_manual_txn_session_pool(state, &session.connection_id, &mut conn).await;
         return Err(MANUAL_TRANSACTION_IDLE_ROLLBACK_ERROR.to_string());
     }
+    // If this future is dropped mid-execution — the frontend cancels the invoke,
+    // the window reloads, or a driver panics — the code below never runs and the
+    // session would stay busy forever ("Transaction session is already
+    // executing" until a new window). The guard clears the flag on every exit
+    // path, including cancellation and unwinding (#14184).
+    let _busy_guard = ManualTransactionBusyGuard::new(state, txn_session_id);
 
     let connection = {
         let sessions = state.transaction_sessions.read().await;
@@ -6567,6 +8227,10 @@ pub async fn execute_in_manual_transaction_with_options(
         if options.bound_statements.is_some() && i > 0 {
             break;
         }
+        // The reported duration must cover the whole dispatch, matching the
+        // auto-commit funnel: a driver that leaves `execution_time_ms` at 0
+        // (the MySQL DML helper did, #16600) must not show 0 ms in the summary.
+        let statement_dispatch_start = std::time::Instant::now();
         let result = match &mut *conn {
             TxnConnection::SqlServer { .. } => {
                 return Err("SQL Server transaction must use its batch executor".to_string())
@@ -6579,6 +8243,7 @@ pub async fn execute_in_manual_transaction_with_options(
                     conn.as_mut().ok_or_else(|| MANUAL_TRANSACTION_SESSION_NOT_FOUND_ERROR.to_string())?,
                     statement,
                     row_limit,
+                    mysql_data_charset,
                 )
                 .await
             }
@@ -6615,20 +8280,32 @@ pub async fn execute_in_manual_transaction_with_options(
                         options.table_data_preview,
                         options.page_size,
                         options.result_session_id.as_deref(),
+                        options.report_compilation_errors,
                     )
                     .await
                 }
             }
             TxnConnection::ExternalDriver { session, config, .. } => {
-                execute_manual_txn_external_driver_statement(session, config, statement, database, schema, row_limit)
-                    .await
+                execute_manual_txn_external_driver_statement(
+                    session,
+                    config,
+                    statement,
+                    database,
+                    schema,
+                    row_limit,
+                    options.defer_lobs,
+                )
+                .await
             }
         };
         match result {
-            Ok(query_result) => {
-                let mut executed = ExecuteMultiResult::success_with_optional_server_large_values(
+            Ok(mut query_result) => {
+                query_result.execution_time_ms =
+                    query_result.execution_time_ms.max(statement_dispatch_start.elapsed().as_millis());
+                let mut executed = ExecuteMultiResult::success_with_optional_server_large_values_and_charset(
                     query_result,
                     options.table_data_preview,
+                    mysql_data_charset,
                 );
                 if classification.get(i).copied().unwrap_or(false) {
                     executed = executed.with_manual_transaction_proven_read_only();
@@ -6730,8 +8407,11 @@ pub(crate) async fn stream_rows_in_manual_transaction_with_cancel<F>(
 where
     F: FnMut(Vec<Vec<serde_json::Value>>) -> Result<(), String> + Send,
 {
-    const TXN_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(MANUAL_TRANSACTION_IDLE_TIMEOUT_SECS);
-
+    let pool_key = {
+        let sessions = state.transaction_sessions.read().await;
+        sessions.get(txn_session_id).ok_or(MANUAL_TRANSACTION_SESSION_NOT_FOUND_ERROR)?.pool_key.clone()
+    };
+    check_read_only_for_connection(state, &pool_key, sql).await?;
     let expired_connection = {
         let mut sessions = state.transaction_sessions.write().await;
         let Some(session) = sessions.get_mut(txn_session_id) else {
@@ -6740,7 +8420,7 @@ where
         if session.busy {
             return Err("Transaction session is already executing".to_string());
         }
-        if session.last_activity.elapsed() > TXN_IDLE_TIMEOUT {
+        if session.last_activity.elapsed() > session.idle_timeout {
             Some(sessions.remove(txn_session_id).expect("session exists").connection)
         } else {
             session.busy = true;
@@ -6754,12 +8434,22 @@ where
         let _ = rollback_manual_txn_connection(&mut conn).await;
         return Err(MANUAL_TRANSACTION_IDLE_ROLLBACK_ERROR.to_string());
     }
+    // Same busy-stuck protection as the batch executor: if this streaming
+    // future is dropped mid-run the guard clears the flag (#14184).
+    let _busy_guard = ManualTransactionBusyGuard::new(state, txn_session_id);
 
-    let (connection, pool_key, connection_id) = {
+    let (connection, pool_key, connection_id, mysql_data_charset) = {
         let sessions = state.transaction_sessions.read().await;
         sessions
             .get(txn_session_id)
-            .map(|session| (Arc::clone(&session.connection), session.pool_key.clone(), session.connection_id.clone()))
+            .map(|session| {
+                (
+                    Arc::clone(&session.connection),
+                    session.pool_key.clone(),
+                    session.connection_id.clone(),
+                    session.mysql_data_charset,
+                )
+            })
             .ok_or(MANUAL_TRANSACTION_SESSION_NOT_FOUND_ERROR)?
     };
     let operation_budget = {
@@ -6825,7 +8515,15 @@ where
                     match row_result {
                         Ok(row) => {
                             batch.push(
-                                (0..row.len()).map(|index| db::mysql::mysql_value_to_json(&row, index)).collect(),
+                                (0..row.len())
+                                    .map(|index| {
+                                        db::mysql::mysql_value_to_json_with_data_charset(
+                                            &row,
+                                            index,
+                                            mysql_data_charset,
+                                        )
+                                    })
+                                    .collect(),
                             );
                             total_rows += 1;
                             if batch.len() >= batch_size {
@@ -6925,7 +8623,7 @@ async fn rotate_clean_read_only_snapshot(conn: &mut TxnConnection, schema: Optio
         TxnConnection::Postgres(conn) => {
             conn.execute_typed("ROLLBACK", &[]).await.map_err(|e| format!("ROLLBACK failed: {e}"))?;
             conn.execute_typed("BEGIN", &[]).await.map_err(|e| format!("BEGIN failed: {e}"))?;
-            if let Some(schema) = schema {
+            if let Some(schema) = db::postgres::normalize_postgres_schema_context(schema) {
                 db::postgres::set_postgres_search_path(
                     conn,
                     schema,
@@ -7102,10 +8800,14 @@ async fn execute_manual_txn_agent_statement(
     table_data_preview: bool,
     page_size: Option<usize>,
     result_session_id: Option<&str>,
+    report_compilation_errors: bool,
 ) -> Result<db::QueryResult, String> {
     let sql = sql_for_execution_context_with_identifier_quote(db_type, statement, schema, client.identifier_quote());
     let execution_schema = schema_for_execution_context(db_type, schema);
-    let options = manual_txn_agent_query_options(row_limit, table_data_preview, page_size, result_session_id);
+    let options = QueryExecutionOptions {
+        report_compilation_errors,
+        ..manual_txn_agent_query_options(row_limit, table_data_preview, page_size, result_session_id)
+    };
     let request = manual_txn_agent_query_request(
         &sql,
         Some(database).filter(|value| !value.is_empty()),
@@ -7143,9 +8845,11 @@ async fn execute_manual_txn_external_driver_statement(
     database: &str,
     schema: Option<&str>,
     row_limit: usize,
+    defer_lobs: bool,
 ) -> Result<db::QueryResult, String> {
     let timeout_secs = config.effective_query_timeout_secs();
     let options = QueryExecutionOptions {
+        defer_lobs,
         max_rows: Some(row_limit.max(1)),
         timeout_secs: Some(timeout_secs),
         ..QueryExecutionOptions::default()
@@ -7162,7 +8866,7 @@ async fn execute_manual_txn_external_driver_statement(
 }
 
 /// Spawn a background task that removes and rolls back a transaction session
-/// after 5 minutes of inactivity. The task does not hold the global lock across
+/// after its idle timeout. The task does not hold the global lock across
 /// I/O: it briefly checks the map, and if the session exists and is expired,
 /// removes it, drops the lock, then rolls back the held connection.
 ///
@@ -7180,14 +8884,16 @@ fn spawn_txn_idle_watcher_for_sessions(
     txn_session_id: String,
 ) {
     tokio::spawn(async move {
-        const TXN_IDLE_TIMEOUT: std::time::Duration =
-            std::time::Duration::from_secs(MANUAL_TRANSACTION_IDLE_TIMEOUT_SECS);
-        tokio::time::sleep(TXN_IDLE_TIMEOUT).await;
+        // The window is fixed per session at BEGIN; a vanished session needs no watcher.
+        let Some(idle_timeout) = sessions.read().await.get(&txn_session_id).map(|session| session.idle_timeout) else {
+            return;
+        };
+        tokio::time::sleep(idle_timeout).await;
 
         let removed: Option<TransactionSession> = {
             let mut guard = sessions.write().await;
             match guard.get(&txn_session_id) {
-                Some(session) if !session.busy && session.last_activity.elapsed() >= TXN_IDLE_TIMEOUT => {
+                Some(session) if !session.busy && session.last_activity.elapsed() >= session.idle_timeout => {
                     guard.remove(&txn_session_id)
                 }
                 _ => None,
@@ -7198,8 +8904,9 @@ fn spawn_txn_idle_watcher_for_sessions(
             let mut conn = session.connection.lock().await;
             let _ = rollback_manual_txn_connection(&mut conn).await;
             log::info!(
-                "[query][manual_txn:idle_timeout] session_id={} auto-rolled back after 5 minutes of inactivity",
-                txn_session_id
+                "[query][manual_txn:idle_timeout] session_id={} auto-rolled back after {}s of inactivity",
+                txn_session_id,
+                session.idle_timeout.as_secs()
             );
         }
     });
@@ -7217,7 +8924,23 @@ async fn execute_manual_txn_mysql_statement(
     conn: &mut mysql_async::Conn,
     sql: &str,
     row_limit: usize,
+    data_charset: Option<db::mysql::MySqlDataCharset>,
 ) -> Result<db::QueryResult, String> {
+    if data_charset.is_some() {
+        return db::mysql::execute_query_on_conn_with_limits_with_data_charset(
+            conn,
+            sql,
+            false,
+            Some(row_limit),
+            None,
+            &[],
+            db::mysql::MySqlQueryDialect::default(),
+            None,
+            data_charset,
+        )
+        .await
+        .map(|result| result.result);
+    }
     if db::mysql::is_result_set_query(sql, db::mysql::MySqlQueryDialect::default()) {
         let start = std::time::Instant::now();
         let mut result = conn.query_iter(sql).await.map_err(|e| format!("Query failed: {e}"))?;
@@ -7232,8 +8955,10 @@ async fn execute_manual_txn_mysql_statement(
             return Ok(db::QueryResult {
                 columns: Vec::new(),
                 column_types: Vec::new(),
+                deferred_large_value_cells: Vec::new(),
                 column_sortables: vec![],
                 spatial_columns: vec![],
+                raw_key_cells: Vec::new(),
                 spatial_values: vec![],
                 rows: vec![],
                 affected_rows,
@@ -7260,13 +8985,19 @@ async fn execute_manual_txn_mysql_statement(
                 break;
             }
             let row = row.map_err(|e| format!("Query failed: {e}"))?;
-            data.push((0..row.len()).map(|i| db::mysql::mysql_value_to_json(&row, i)).collect());
+            data.push(
+                (0..row.len())
+                    .map(|i| db::mysql::mysql_value_to_json_with_data_charset(&row, i, data_charset))
+                    .collect(),
+            );
         }
         Ok(db::QueryResult {
             columns,
             column_types,
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![],
             spatial_columns: vec![],
+            raw_key_cells: Vec::new(),
             spatial_values: vec![],
             rows: data,
             affected_rows: 0,
@@ -7280,18 +9011,21 @@ async fn execute_manual_txn_mysql_statement(
             messages: Vec::new(),
         })
     } else {
+        let start = std::time::Instant::now();
         let result = conn.query_iter(sql).await.map_err(|e| format!("Query failed: {e}"))?;
         let affected_rows = result.affected_rows();
         result.drop_result().await.map_err(|e| format!("Query failed: {e}"))?;
         Ok(db::QueryResult {
             columns: vec![],
             column_types: Vec::new(),
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![],
             spatial_columns: vec![],
+            raw_key_cells: Vec::new(),
             spatial_values: vec![],
             rows: vec![],
             affected_rows,
-            execution_time_ms: 0,
+            execution_time_ms: start.elapsed().as_millis(),
             server_execute_time_us: None,
             query_timings_ms: None,
             truncated: false,
@@ -7348,8 +9082,10 @@ pub async fn commit_manual_transaction(state: &AppState, txn_session_id: &str) -
     Ok(db::QueryResult {
         columns: vec![],
         column_types: Vec::new(),
+        deferred_large_value_cells: Vec::new(),
         column_sortables: vec![],
         spatial_columns: vec![],
+        raw_key_cells: Vec::new(),
         spatial_values: vec![],
         rows: vec![],
         affected_rows: 0,
@@ -7382,8 +9118,10 @@ pub async fn rollback_manual_transaction(state: &AppState, txn_session_id: &str)
     Ok(db::QueryResult {
         columns: vec![],
         column_types: Vec::new(),
+        deferred_large_value_cells: Vec::new(),
         column_sortables: vec![],
         spatial_columns: vec![],
+        raw_key_cells: Vec::new(),
         spatial_values: vec![],
         rows: vec![],
         affected_rows: 0,
@@ -7404,6 +9142,317 @@ mod tests {
     use crate::query_cancel::RunningTaskMetadata;
     use std::sync::atomic::Ordering;
     use tokio::time::timeout;
+
+    #[test]
+    fn mysql_session_lost_message_keeps_the_statement_error() {
+        let message = mysql_session_lost_message(
+            Some("Input/output error: Driver error: Connection to the server is closed."),
+            "Connection to the server is closed.",
+        );
+        assert!(message.starts_with("MYSQL_CLIENT_SESSION_LOST"), "{message}");
+        assert!(
+            message.contains("Input/output error: Driver error: Connection to the server is closed."),
+            "the statement error must survive the failed rollback: {message}"
+        );
+        assert!(
+            message.contains("could not be verified afterwards"),
+            "the rollback failure must still be named: {message}"
+        );
+    }
+
+    #[test]
+    fn mysql_session_lost_message_keeps_the_unverifiable_wording_without_a_statement_error() {
+        let message = mysql_session_lost_message(None, "Connection to the server is closed.");
+        assert_eq!(
+            message,
+            "MYSQL_CLIENT_SESSION_LOST: The MySQL session state could not be verified. The transaction outcome may be unknown: Connection to the server is closed."
+        );
+    }
+
+    /// The MySQL manual transaction DML branch used to report a constant
+    /// `execution_time_ms: 0` (#16600), so the statement summary showed 0 ms for
+    /// every UPDATE while SELECT reported real durations. A mock server that
+    /// answers slowly makes the measured span observable.
+    #[tokio::test]
+    async fn mysql_manual_transaction_dml_reports_measured_execution_time() {
+        use mysql_async::consts::{CapabilityFlags as Caps, StatusFlags};
+        use mysql_common::proto::MySerialize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_packet(socket: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+            let mut header = [0; 4];
+            socket.read_exact(&mut header).await.ok()?;
+            let length = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+            let mut payload = vec![0; length];
+            socket.read_exact(&mut payload).await.ok()?;
+            Some(payload)
+        }
+
+        async fn write_packet(socket: &mut tokio::net::TcpStream, seq: u8, payload: &[u8]) {
+            let length = (payload.len() as u32).to_le_bytes();
+            socket.write_all(&[length[0], length[1], length[2], seq]).await.unwrap();
+            socket.write_all(payload).await.unwrap();
+        }
+
+        const OK_PACKET: &[u8] = &[0, 1, 0, 2, 0, 0, 0];
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let greeting = mysql_common::packets::HandshakePacket::new(
+                10,
+                &b"5.7.44-test"[..],
+                1,
+                *b"12345678",
+                Some(&b"abcdefghijkl\0"[..]),
+                Caps::CLIENT_PROTOCOL_41
+                    | Caps::CLIENT_SECURE_CONNECTION
+                    | Caps::CLIENT_PLUGIN_AUTH
+                    | Caps::CLIENT_DEPRECATE_EOF,
+                33,
+                StatusFlags::SERVER_STATUS_AUTOCOMMIT,
+                Some(&b"mysql_native_password"[..]),
+            );
+            let mut greeting_payload = Vec::new();
+            greeting.serialize(&mut greeting_payload);
+            write_packet(&mut socket, 0, &greeting_payload).await;
+            let _auth = read_packet(&mut socket).await;
+            write_packet(&mut socket, 2, &[0, 0, 0, 2, 0, 0, 0]).await;
+            while let Some(command) = read_packet(&mut socket).await {
+                match command.first().copied() {
+                    None | Some(0x01) => break,
+                    Some(0x03) => {
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        write_packet(&mut socket, 1, OK_PACKET).await;
+                    }
+                    _ => write_packet(&mut socket, 1, &[0, 0, 0, 2, 0, 0, 0]).await,
+                }
+            }
+        });
+
+        let url = format!("mysql://test:secret@127.0.0.1:{port}/dbx_test?max_allowed_packet=65536&wait_timeout=60");
+        let opts = mysql_async::Opts::from_url(&url).expect("mock MySQL URL");
+        let mut conn = mysql_async::Conn::new(opts).await.expect("connect to mock MySQL server");
+        let result =
+            execute_manual_txn_mysql_statement(&mut conn, "UPDATE t SET v = 1", 10, None).await.expect("DML statement");
+        assert_eq!(result.affected_rows, 1);
+        assert!(
+            result.execution_time_ms >= 50,
+            "manual transaction DML must report the measured duration, got {} ms",
+            result.execution_time_ms
+        );
+        drop(conn);
+        timeout(std::time::Duration::from_secs(2), server)
+            .await
+            .expect("mock MySQL server must stop after the client disconnects")
+            .expect("mock MySQL server task");
+    }
+
+    #[test]
+    fn statement_scope_checks_sqlserver_transaction_scripts_and_go_batches() {
+        let sqlserver = Some(DatabaseType::SqlServer);
+        for sql in [
+            "BEGIN TRANSACTION; UPDATE t SET a = 1; COMMIT;",
+            "SELECT 1\nGO\nUPDATE t SET a = 1",
+            "SELECT a INTO t2 FROM t",
+            "WAITFOR DELAY '00:00:02'; INSERT INTO t VALUES (1);",
+            "WAITFOR (RECEIVE TOP(1) * FROM queue), TIMEOUT 2000",
+        ] {
+            assert_eq!(statement_scope(sql, sqlserver), StatementScope::Write, "{sql}");
+            assert_eq!(statement_server_budget(Some(1), Some(1), sqlserver, sql), None, "{sql}");
+        }
+        assert_eq!(
+            statement_scope("BEGIN TRANSACTION; CREATE TABLE t (id int); COMMIT;", sqlserver),
+            StatementScope::SchemaChange
+        );
+        assert_eq!(statement_scope("SELECT 1\nGO\nSELECT 2", sqlserver), StatementScope::Read);
+        assert_eq!(statement_scope("WAITFOR DELAY '00:00:10'; SELECT 1", sqlserver), StatementScope::Read);
+    }
+
+    #[test]
+    fn statement_scope_classifies_ddl_writes_and_reads() {
+        let mysql = Some(DatabaseType::Mysql);
+        // Vendor DDL that sqlparser cannot always parse must still be recognised.
+        assert_eq!(
+            statement_scope("CREATE TABLE t (id INT) PARTITION BY HASH(id) PARTITIONS 4", mysql),
+            StatementScope::SchemaChange
+        );
+        assert_eq!(
+            statement_scope("ALTER TABLE t ADD PARTITION (PARTITION p1 VALUES LESS THAN (10))", mysql),
+            StatementScope::SchemaChange
+        );
+        assert_eq!(statement_scope("DROP TABLE t", mysql), StatementScope::SchemaChange);
+        assert_eq!(statement_scope("INSERT INTO t SELECT * FROM s", mysql), StatementScope::Write);
+        assert_eq!(statement_scope("/* migration */\n  update t set a = 1", mysql), StatementScope::Write);
+        assert_eq!(statement_scope("SELECT * FROM t", mysql), StatementScope::Read);
+        assert_eq!(statement_scope("SHOW CREATE TABLE t", mysql), StatementScope::Read);
+    }
+
+    #[test]
+    fn schema_changes_are_never_bounded_by_any_timeout() {
+        let mysql = Some(DatabaseType::Mysql);
+        // Even an explicitly configured write limit must not reach a schema change:
+        // cancelling one leaves the server rolling back while holding metadata locks.
+        assert_eq!(
+            resolve_statement_timeout(
+                Some(60),
+                Some(5),
+                mysql,
+                "ALTER TABLE t ADD PARTITION (PARTITION p1 VALUES LESS THAN (10))"
+            ),
+            StatementTimeout::Unlimited
+        );
+        assert_eq!(
+            resolve_statement_timeout(Some(60), Some(5), mysql, "CREATE TABLE t (id INT)"),
+            StatementTimeout::Unlimited
+        );
+    }
+
+    #[test]
+    fn writes_are_unlimited_by_default_and_detached_when_limited() {
+        let mysql = Some(DatabaseType::Mysql);
+        assert_eq!(
+            resolve_statement_timeout(Some(60), Some(0), mysql, "INSERT INTO t VALUES (1)"),
+            StatementTimeout::Unlimited
+        );
+        assert_eq!(resolve_statement_timeout(Some(60), None, mysql, "UPDATE t SET a = 1"), StatementTimeout::Unlimited);
+        assert_eq!(
+            resolve_statement_timeout(Some(60), Some(5), mysql, "INSERT INTO t VALUES (1)"),
+            StatementTimeout::Detach(Duration::from_secs(5))
+        );
+    }
+
+    #[test]
+    fn reads_keep_the_cancel_semantics() {
+        let mysql = Some(DatabaseType::Mysql);
+        assert_eq!(
+            resolve_statement_timeout(Some(60), Some(5), mysql, "SELECT 1"),
+            StatementTimeout::Cancel(Duration::from_secs(60))
+        );
+        assert_eq!(
+            resolve_statement_timeout(None, Some(5), mysql, "SELECT 1"),
+            StatementTimeout::Cancel(QUERY_TIMEOUT)
+        );
+        assert_eq!(resolve_statement_timeout(Some(0), Some(5), mysql, "SELECT 1"), StatementTimeout::Unlimited);
+    }
+
+    #[test]
+    fn detach_never_asks_the_server_to_cancel() {
+        let detach = StatementTimeout::Detach(Duration::from_secs(5));
+        assert_eq!(detach.server_budget(), None);
+        assert_eq!(detach.client_wait(), Some(Duration::from_secs(5)));
+        assert!(!detach.cancels_on_timeout());
+
+        let cancel = StatementTimeout::Cancel(Duration::from_secs(60));
+        assert_eq!(cancel.server_budget(), Some(Duration::from_secs(60)));
+        assert_eq!(cancel.client_wait(), Some(Duration::from_secs(60)));
+        assert!(cancel.cancels_on_timeout());
+
+        let unlimited = StatementTimeout::Unlimited;
+        assert_eq!(unlimited.server_budget(), None);
+        assert_eq!(unlimited.client_wait(), None);
+        assert!(!unlimited.cancels_on_timeout());
+    }
+
+    #[test]
+    fn detached_timeout_message_does_not_claim_failure() {
+        let message = detached_write_timeout_message(Duration::from_secs(5));
+        assert!(message.contains("still running"), "{message}");
+        assert!(message.contains("Nothing was cancelled"), "{message}");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DBX_NAVICAT_MYSQL_SOCKET for an isolated MySQL instance"]
+    async fn stateless_mysql_context_survives_pool_replacement_on_first_execution() {
+        use mysql_async::prelude::Queryable;
+        let socket = std::env::var("DBX_NAVICAT_MYSQL_SOCKET").unwrap();
+        let opts = mysql_async::OptsBuilder::default().socket(Some(socket)).user(Some("root"));
+        let mut conn = mysql_async::Conn::new(opts).await.unwrap();
+        let database = format!("dbx_context_{}", uuid::Uuid::new_v4().simple());
+        conn.query_drop(format!("CREATE DATABASE `{database}`")).await.unwrap();
+        let dir = std::env::temp_dir().join(format!("dbx-navicat-context-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(crate::persistence::test_storage::open(&dir.join("storage.db")).await.unwrap());
+        let key = "conn:session:tab-1";
+        let mut config = test_connection_config(DatabaseType::Mysql);
+        config.id = "conn".into();
+        state.configs.write().await.insert(config.id.clone(), config);
+        let old = db::mysql::MySqlPool::new("mysql://root@127.0.0.1:3306", 1);
+        state
+            .update_connection_pools(|pools| {
+                pools.insert(key.into(), PoolKind::Mysql(old.clone(), crate::connection::MysqlMode::Normal))
+            })
+            .await;
+        state.mysql_client_session_database_change(key, &old, 1, "").await.unwrap();
+        let mut pool = db::mysql::MySqlPool::new("mysql://root@127.0.0.1:3306", 1);
+        pool.set_stateless_http_tunnel();
+        state
+            .update_connection_pools(|pools| {
+                pools.insert(key.into(), PoolKind::Mysql(pool.clone(), crate::connection::MysqlMode::Normal))
+            })
+            .await;
+        // First execution after replacement must apply database context, not
+        // consume the query with a false persistent-session-loss error.
+        apply_mysql_client_session_context(&state, key, &pool, &mut conn, &database).await.unwrap();
+        assert_eq!(conn.query_first::<String, _>("SELECT DATABASE()").await.unwrap(), Some(database.clone()));
+        apply_mysql_client_session_context(&state, key, &pool, &mut conn, "information_schema").await.unwrap();
+        assert_eq!(
+            conn.query_first::<String, _>("SELECT DATABASE()").await.unwrap(),
+            Some("information_schema".into())
+        );
+        conn.query_drop(format!("DROP DATABASE `{database}`")).await.unwrap();
+        conn.disconnect().await.unwrap();
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn deferred_cells_reach_all_multi_result_success_constructors_once() {
+        let sample = || {
+            serde_json::from_value::<db::QueryResult>(serde_json::json!({
+                "columns": ["__DBX_LARGE_VALUE_BYTES_user_column"], "rows": [["preview"]],
+                "affected_rows": 0, "execution_time_ms": 0,
+                "large_value_cells": [{ "row_index": 0, "column_index": 0,
+                    "original_bytes": 67108864, "value_ref": "original-reference" }]
+            }))
+            .unwrap()
+        };
+        for result in [
+            ExecuteMultiResult::from(sample()),
+            ExecuteMultiResult::success_with_index(sample(), 0),
+            ExecuteMultiResult::success_with_index_and_large_values(sample(), 0, Vec::new(), false),
+            ExecuteMultiResult::success_with_optional_server_large_values(sample(), false),
+        ] {
+            assert!(result.result.deferred_large_value_cells.is_empty());
+            assert_eq!(result.large_value_cells.len(), 1);
+            assert_eq!(result.result.columns, vec!["__DBX_LARGE_VALUE_BYTES_user_column"]);
+            let wire = serde_json::to_string(&result).unwrap();
+            assert_eq!(wire.matches("\"large_value_cells\":").count(), 1);
+            assert!(wire.contains("original-reference"));
+        }
+    }
+
+    #[test]
+    fn deferred_cells_follow_columns_when_nclob_markers_are_removed() {
+        let sample = || {
+            serde_json::from_value::<db::QueryResult>(serde_json::json!({
+            "columns": ["ID", "N", "__DBX_LARGE_VALUE_BYTES_T_1", "C"],
+            "rows": [[1, "national preview", "T:3", "clob preview"]],
+            "affected_rows": 0, "execution_time_ms": 0,
+            "large_value_cells": [{"row_index":0,"column_index":3,"original_bytes":67108864,"value_ref":"clob-original"}]
+        })).unwrap()
+        };
+        for result in [
+            ExecuteMultiResult::success_with_optional_server_large_values(sample(), true),
+            ExecuteMultiResult::success_with_index_and_large_values(sample(), 0, Vec::new(), true),
+        ] {
+            assert_eq!(result.result.columns, vec!["ID", "N", "C"]);
+            let deferred = result.large_value_cells.iter().find(|cell| cell.value_ref.is_some()).unwrap();
+            assert_eq!(deferred.column_index, 2);
+            assert_eq!(deferred.value_ref.as_deref(), Some("clob-original"));
+            assert!(result.large_value_cells.iter().any(|cell| cell.column_index == 1 && cell.value_ref.is_none()));
+        }
+    }
 
     mod manual_transaction_snapshot_tests {
         use super::*;
@@ -7516,10 +9565,12 @@ mod tests {
             state.transaction_sessions.write().await.insert(
                 "snapshot".to_string(),
                 TransactionSession {
+                    mysql_data_charset: None,
                     sqlserver: None,
                     connection: Arc::new(tokio::sync::Mutex::new(TxnConnection::Postgres(Box::new(connection)))),
                     pool_key: "conn-1".to_string(),
                     last_activity: std::time::Instant::now(),
+                    idle_timeout: std::time::Duration::from_secs(MANUAL_TRANSACTION_IDLE_TIMEOUT_SECS),
                     busy: false,
                     snapshot_rotation_safe: true,
                     connection_id: "conn-1".to_string(),
@@ -8019,6 +10070,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn query_execution_publishes_observation_events() {
+        use dbx_types::models::observability::{KIND_CONNECTION_OPENED, KIND_QUERY_FINISHED, KIND_QUERY_STARTED};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let storage =
+            crate::persistence::test_storage::open(&dir.path().join("storage.db")).await.expect("open test storage");
+        let state = AppState::new(storage);
+        let connection_id = "sqlite-observation";
+        let db_path = dir.path().join("observation.db");
+        std::fs::File::create(&db_path).expect("create SQLite database file");
+        let mut config = test_connection_config(DatabaseType::Sqlite);
+        config.id = connection_id.to_string();
+        config.host = db_path.to_string_lossy().into_owned();
+        config.query_timeout_secs = 0;
+        state.configs.write().await.insert(connection_id.to_string(), config);
+
+        // Attach the observer before the pool exists so the connection tap is
+        // exercised from the same funnel the query tap uses. Interest, not a
+        // bare receiver, is what enables publishing.
+        state.host_observations.interest().acquire(
+            "test",
+            &[
+                dbx_types::models::observability::OBSERVE_CONNECTIONS_PERMISSION.to_string(),
+                dbx_types::models::observability::OBSERVE_QUERIES_PERMISSION.to_string(),
+            ],
+        );
+        let mut events = state.host_observations.subscribe();
+
+        state.get_or_create_pool_for_session(connection_id, Some(""), None).await.expect("create SQLite pool");
+
+        let opened = events.recv().await.expect("connection.opened event");
+        assert_eq!(opened.kind, KIND_CONNECTION_OPENED);
+        assert_eq!(opened.connection_id.as_deref(), Some(connection_id));
+        assert_eq!(opened.payload["reason"], "on_demand");
+        assert_eq!(opened.payload["dbType"], "sqlite");
+
+        let result = execute_sql_statement_with_options_typed(
+            &state,
+            connection_id,
+            "",
+            "SELECT 1 AS n",
+            None,
+            None,
+            QueryExecutionOptions { execution_id: Some("obs-1".to_string()), ..Default::default() },
+        )
+        .await
+        .expect("execute select");
+        assert_eq!(result.rows.len(), 1);
+
+        let started = loop {
+            let event = events.recv().await.expect("observation event");
+            if event.kind == KIND_QUERY_STARTED {
+                break event;
+            }
+        };
+        assert_eq!(started.connection_id.as_deref(), Some(connection_id));
+        assert_eq!(started.payload["executionId"], "obs-1");
+        assert_eq!(started.payload["sql"], "SELECT 1 AS n");
+
+        let finished = loop {
+            let event = events.recv().await.expect("observation event");
+            if event.kind == KIND_QUERY_FINISHED {
+                break event;
+            }
+        };
+        assert_eq!(finished.payload["executionId"], "obs-1");
+        assert_eq!(finished.payload["status"], "ok");
+        assert_eq!(finished.payload["rowCount"], 1);
+        assert!(finished.payload["durationMs"].is_u64());
+    }
+
+    #[tokio::test]
     async fn sqlite_cancelled_query_can_execute_again_on_same_client_session() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -8200,6 +10323,19 @@ mod tests {
 
         let count = db::sqlite::execute_query(&pool, "SELECT COUNT(*) AS n FROM t").await.expect("count rows");
         assert_eq!(count.rows[0][0], serde_json::json!(2));
+    }
+
+    #[test]
+    fn agent_query_params_send_compilation_error_flag_only_when_requested() {
+        let requested = || QueryExecutionOptions { report_compilation_errors: true, ..Default::default() };
+        assert_eq!(agent_execute_query_params("x", None, None, requested())["reportCompilationErrors"], true);
+        assert_eq!(agent_execute_query_page_params("x", None, None, requested())["reportCompilationErrors"], true);
+        assert!(agent_execute_query_params("x", None, None, Default::default())
+            .get("reportCompilationErrors")
+            .is_none());
+        assert!(agent_execute_query_page_params("x", None, None, Default::default())
+            .get("reportCompilationErrors")
+            .is_none());
     }
 
     #[test]
@@ -8514,7 +10650,95 @@ for line in sys.stdin:
         assert!(validate_query_execution_mode(Some(DatabaseType::Postgres), "SELECT 1; SELECT 2", &options).is_err());
     }
 
-    fn test_connection_config(db_type: DatabaseType) -> ConnectionConfig {
+    pub(super) fn idle_test_session(idle_timeout: Duration) -> TransactionSession {
+        TransactionSession {
+            mysql_data_charset: None,
+            sqlserver: None,
+            connection: Arc::new(tokio::sync::Mutex::new(TxnConnection::Mysql(None))),
+            pool_key: "conn-1".to_string(),
+            last_activity: std::time::Instant::now(),
+            idle_timeout,
+            busy: false,
+            snapshot_rotation_safe: false,
+            connection_id: "conn-1".to_string(),
+            database: "test".to_string(),
+            schema: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_watcher_rolls_back_after_the_session_own_timeout() {
+        let sessions = Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+        {
+            let mut guard = sessions.write().await;
+            guard.insert("short".to_string(), idle_test_session(Duration::from_millis(50)));
+            guard.insert("long".to_string(), idle_test_session(Duration::from_secs(3600)));
+        }
+        spawn_txn_idle_watcher_for_sessions(Arc::clone(&sessions), "short".to_string());
+        spawn_txn_idle_watcher_for_sessions(Arc::clone(&sessions), "long".to_string());
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        let guard = sessions.read().await;
+        assert!(!guard.contains_key("short"), "a 50ms session must be reaped long before the 300s default");
+        assert!(guard.contains_key("long"), "a session with a longer window must survive the same wait");
+    }
+
+    #[test]
+    fn keepalive_interval_stays_inside_the_idle_window() {
+        // The minimum configurable window is 30s; the tick must land well
+        // before it instead of racing the idle watcher at the same instant.
+        assert_eq!(manual_transaction_keepalive_interval(Duration::from_secs(30)), Duration::from_secs(10));
+        assert_eq!(manual_transaction_keepalive_interval(Duration::from_secs(300)), Duration::from_secs(30));
+        assert!(manual_transaction_keepalive_interval(Duration::from_millis(60)) < Duration::from_millis(60));
+    }
+
+    #[tokio::test]
+    async fn keep_alive_holds_a_short_window_session_until_the_guard_drops() {
+        let dir = std::env::temp_dir().join(format!("dbx-txn-keepalive-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = crate::persistence::test_storage::open(&dir.join("storage.db")).await.unwrap();
+        let state = AppState::new(storage);
+        state
+            .transaction_sessions
+            .write()
+            .await
+            .insert("snapshot".to_string(), idle_test_session(Duration::from_millis(60)));
+        spawn_txn_idle_watcher(&state, "snapshot".to_string());
+
+        let guard = keep_manual_transaction_alive(&state, "snapshot").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            state.transaction_sessions.read().await.contains_key("snapshot"),
+            "a kept-alive session must survive well past its own idle window"
+        );
+
+        drop(guard);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            !state.transaction_sessions.read().await.contains_key("snapshot"),
+            "dropping the guard restores the normal idle rollback"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn manual_transaction_idle_timeout_follows_connection_config() {
+        let dir = std::env::temp_dir().join(format!("dbx-txn-timeout-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = crate::persistence::test_storage::open(&dir.join("storage.db")).await.unwrap();
+        let state = AppState::new(storage);
+        let mut config = test_connection_config(DatabaseType::Postgres);
+        config.manual_transaction_timeout_secs = 1_800;
+        state.configs.write().await.insert(config.id.clone(), config);
+
+        assert_eq!(manual_transaction_idle_timeout(&state, "conn-1").await, Duration::from_secs(1_800));
+        // An unknown connection keeps the historical five-minute window.
+        assert_eq!(manual_transaction_idle_timeout(&state, "missing").await, Duration::from_secs(300));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    pub(super) fn test_connection_config(db_type: DatabaseType) -> ConnectionConfig {
         ConnectionConfig {
             oracle_oci_nls_lang: None,
             oracle_oci_tns_admin: None,
@@ -8539,13 +10763,18 @@ for line in sys.stdin:
             show_system_schemas: false,
             sidebar_auto_load_all_tables: false,
             show_database_links: None,
+            show_native_jobs: None,
+            show_user_admin: None,
             attached_databases: Vec::new(),
             init_script: None,
             color: None,
             transport_layers: Vec::new(),
             connect_timeout_secs: 10,
             query_timeout_secs: 30,
+            write_timeout_secs: 0,
             idle_timeout_secs: 60,
+            manual_transaction_timeout_secs: 300,
+            idle_disconnect_secs: 0,
             keepalive_interval_secs: 30,
             ssl: false,
             ca_cert_path: String::new(),
@@ -8583,6 +10812,7 @@ for line in sys.stdin:
             is_production: false,
             production_databases: vec![],
             production_badge_scope: None,
+            watermark: None,
             database_info: None,
         }
     }
@@ -9204,9 +11434,14 @@ for line in sys.stdin:
         statement_outcomes: std::collections::VecDeque<Result<Vec<db::mysql::MySqlQueryResult>, String>>,
         batches: Vec<Vec<String>>,
         statements: Vec<String>,
+        fewer_results_downgrades: usize,
     }
 
     impl MysqlBatchStatementExecutor for FakePipelinedMysqlBatchExecutor {
+        fn on_non_result_batch_fewer_results(&mut self) {
+            self.fewer_results_downgrades += 1;
+        }
+
         async fn execute_statement(&mut self, statement: &str) -> Result<Vec<db::mysql::MySqlQueryResult>, String> {
             self.statements.push(statement.to_string());
             self.statement_outcomes.pop_front().expect("test outcome for single statement")
@@ -9257,6 +11492,35 @@ for line in sys.stdin:
         execute_sql_statement(&state, connection_id, "", "CREATE TABLE users (id INTEGER)", None, None).await.unwrap();
         for key in keys {
             assert!(state.storage.load_schema_cache(key).await.unwrap().is_none(), "stale cache: {key}");
+        }
+        for key in keys {
+            state.storage.save_schema_cache(key, &serde_json::json!({"old": true})).await.unwrap();
+        }
+        execute_statements_in_transaction(
+            &state,
+            connection_id,
+            "",
+            &["INSERT INTO users VALUES (1)".into()],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        for key in keys {
+            assert!(state.storage.load_schema_cache(key).await.unwrap().is_some(), "DML evicted cache: {key}");
+        }
+        execute_statements_in_transaction(
+            &state,
+            connection_id,
+            "",
+            &["ALTER TABLE users ADD COLUMN added INTEGER".into(), "SELECT 1".into()],
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        for key in keys {
+            assert!(state.storage.load_schema_cache(key).await.unwrap().is_none(), "stale cache after commit: {key}");
         }
         assert!(state.storage.load_schema_cache(unrelated).await.unwrap().is_some());
     }
@@ -9790,6 +12054,22 @@ for line in sys.stdin:
         assert_eq!(error_action, Some(PoolErrorAction::Keep));
     }
 
+    #[test]
+    fn mysql_non_result_batch_keeps_separators_out_of_trailing_line_comments() {
+        let statements = vec![
+            "INSERT INTO t (id) SELECT 1 FROM t WHERE 1 = 0   -- trailing comment".to_string(),
+            "UPDATE t SET id = 2 # hash comment".to_string(),
+            "DELETE FROM t".to_string(),
+        ];
+
+        assert_eq!(
+            mysql_non_result_batch_sql(&statements),
+            "INSERT INTO t (id) SELECT 1 FROM t WHERE 1 = 0   -- trailing comment\n;\n\
+             UPDATE t SET id = 2 # hash comment\n;\n\
+             DELETE FROM t"
+        );
+    }
+
     #[tokio::test]
     async fn mysql_batch_pipelines_adjacent_non_result_statements() {
         let statements = vec![
@@ -9802,14 +12082,17 @@ for line in sys.stdin:
             batch_outcomes: std::collections::VecDeque::from([db::mysql::MySqlNonResultBatchOutcome {
                 results: vec![empty_query_result(2), empty_query_result(3)],
                 error: None,
+                fewer_results_than_expected: false,
             }]),
             statement_outcomes: std::collections::VecDeque::from([
                 mysql_batch_result(empty_query_result(1)),
                 mysql_batch_result(db::QueryResult {
                     columns: vec!["COUNT(*)".to_string()],
                     column_types: vec!["BIGINT".to_string()],
+                    deferred_large_value_cells: Vec::new(),
                     column_sortables: vec![],
                     spatial_columns: vec![],
+                    raw_key_cells: Vec::new(),
                     spatial_values: vec![],
                     rows: vec![vec![serde_json::json!(2)]],
                     affected_rows: 0,
@@ -9825,6 +12108,7 @@ for line in sys.stdin:
             ]),
             batches: Vec::new(),
             statements: Vec::new(),
+            fewer_results_downgrades: 0,
         };
         let progress_events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let progress: ExecuteMultiProgressCallback = {
@@ -9869,10 +12153,12 @@ for line in sys.stdin:
             batch_outcomes: std::collections::VecDeque::from([db::mysql::MySqlNonResultBatchOutcome {
                 results: vec![empty_query_result(1)],
                 error: Some("Duplicate entry".to_string()),
+                fewer_results_than_expected: false,
             }]),
             statement_outcomes: std::collections::VecDeque::new(),
             batches: Vec::new(),
             statements: Vec::new(),
+            fewer_results_downgrades: 0,
         };
         let progress_events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let progress: ExecuteMultiProgressCallback = {
@@ -9919,10 +12205,12 @@ for line in sys.stdin:
             batch_outcomes: std::collections::VecDeque::from([db::mysql::MySqlNonResultBatchOutcome {
                 results: Vec::new(),
                 error: Some(QUERY_CANCELED.to_string()),
+                fewer_results_than_expected: false,
             }]),
             statement_outcomes: std::collections::VecDeque::new(),
             batches: Vec::new(),
             statements: Vec::new(),
+            fewer_results_downgrades: 0,
         };
 
         let (results, error_action) = execute_mysql_batch_statements(
@@ -9944,6 +12232,50 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn mysql_pipelined_batch_downgrades_and_does_not_replay_on_fewer_results() {
+        let statements = (1..=5).map(|i| format!("INSERT INTO users(id) VALUES ({i})")).collect::<Vec<_>>();
+        let real_error = db::mysql::mysql_batch_fewer_results_error(5, 1);
+        assert!(
+            !is_connection_error(&real_error),
+            "fewer-results error must not be classified as a connection error: {real_error}"
+        );
+        assert_eq!(mysql_batch_pool_error_action(Some(DatabaseType::Mysql), &real_error), PoolErrorAction::Keep);
+        let mut executor = FakePipelinedMysqlBatchExecutor {
+            batch_outcomes: std::collections::VecDeque::from([db::mysql::MySqlNonResultBatchOutcome {
+                results: vec![empty_query_result(1)],
+                error: Some(real_error),
+                fewer_results_than_expected: true,
+            }]),
+            statement_outcomes: std::collections::VecDeque::new(),
+            batches: Vec::new(),
+            statements: Vec::new(),
+            fewer_results_downgrades: 0,
+        };
+
+        let (results, error_action) = execute_mysql_batch_statements(
+            &mut executor,
+            &statements,
+            Some(DatabaseType::Mysql),
+            db::mysql::MySqlQueryDialect::default(),
+            None,
+            false,
+            Some(MYSQL_MULTI_STATEMENT_BATCH_MAX_BYTES),
+            None,
+        )
+        .await;
+
+        assert_eq!(executor.fewer_results_downgrades, 1);
+        assert!(executor.statements.is_empty(), "remaining DML statements must not be replayed automatically");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].statement_index, Some(0));
+        assert!(!results[0].execution_error);
+        assert_eq!(results[1].statement_index, Some(1));
+        assert!(results[1].execution_error);
+        assert_eq!(results[1].error.as_ref().map(|error| error.code()), Some("DBX-JDBC-4001"));
+        assert_eq!(error_action, Some(PoolErrorAction::Keep));
+    }
+
+    #[tokio::test]
     async fn mysql_pipelined_batch_does_not_add_a_failure_after_every_statement_completed() {
         let statements =
             vec!["INSERT INTO users(id) VALUES (1)".to_string(), "INSERT INTO users(id) VALUES (2)".to_string()];
@@ -9951,10 +12283,12 @@ for line in sys.stdin:
             batch_outcomes: std::collections::VecDeque::from([db::mysql::MySqlNonResultBatchOutcome {
                 results: vec![empty_query_result(1), empty_query_result(1)],
                 error: Some(QUERY_CANCELED.to_string()),
+                fewer_results_than_expected: false,
             }]),
             statement_outcomes: std::collections::VecDeque::new(),
             batches: Vec::new(),
             statements: Vec::new(),
+            fewer_results_downgrades: 0,
         };
         let progress_events = Arc::new(std::sync::Mutex::new(Vec::new()));
         let progress: ExecuteMultiProgressCallback = {
@@ -10078,14 +12412,38 @@ for line in sys.stdin:
         assert!(!mysql_non_result_pipeline_enabled(2, false, crate::connection::MysqlMode::Bare));
     }
 
+    #[test]
+    fn mysql_statements_have_non_result_batch_requires_adjacent_batchable_dml() {
+        let dialect = db::mysql::MySqlQueryDialect::default();
+        assert!(!mysql_statements_have_non_result_batch(&["SELECT 1".to_string(), "SELECT 2".to_string()], dialect));
+        assert!(!mysql_statements_have_non_result_batch(
+            &[
+                "SET @parent_id = 'p1'".to_string(),
+                "INSERT INTO sys_permission (id) VALUES ('1')".to_string(),
+                "SELECT 1".to_string(),
+            ],
+            dialect
+        ));
+        assert!(mysql_statements_have_non_result_batch(
+            &[
+                "SET @parent_id = 'p1'".to_string(),
+                "INSERT INTO sys_permission (id) VALUES ('1')".to_string(),
+                "INSERT INTO sys_permission (id) VALUES ('2')".to_string(),
+            ],
+            dialect
+        ));
+    }
+
     #[tokio::test]
     async fn mysql_batch_preserves_multiple_result_sets_from_one_statement() {
         let statements = vec!["CALL testA()".to_string(), "UPDATE users SET active = 1".to_string()];
         let result_set = |value| db::QueryResult {
             columns: vec!["value".to_string()],
             column_types: vec!["INT".to_string()],
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![],
             spatial_columns: vec![],
+            raw_key_cells: Vec::new(),
             spatial_values: vec![],
             rows: vec![vec![serde_json::json!(value)]],
             affected_rows: 0,
@@ -10300,7 +12658,13 @@ for line in sys.stdin:
         let result = ExecuteMultiResult::success_with_index_and_large_values(
             empty_query_result(1),
             0,
-            vec![db::LargeValueCell { row_index: 2, column_index: 3, original_bytes: 65_536, value_ref: None }],
+            vec![db::LargeValueCell {
+                row_index: 2,
+                column_index: 3,
+                original_bytes: 65_536,
+                pending_decode: None,
+                value_ref: None,
+            }],
             false,
         );
 
@@ -10314,28 +12678,82 @@ for line in sys.stdin:
     #[test]
     fn large_value_cell_merge_replaces_driver_entries_and_appends_server_entries() {
         let driver_cells = vec![
-            db::LargeValueCell { row_index: 1, column_index: 2, original_bytes: 10, value_ref: None },
-            db::LargeValueCell { row_index: 3, column_index: 4, original_bytes: 20, value_ref: None },
+            db::LargeValueCell {
+                row_index: 1,
+                column_index: 2,
+                original_bytes: 10,
+                pending_decode: None,
+                value_ref: None,
+            },
+            db::LargeValueCell {
+                row_index: 3,
+                column_index: 4,
+                original_bytes: 20,
+                pending_decode: None,
+                value_ref: None,
+            },
         ];
         let server_cells = vec![
-            db::LargeValueCell { row_index: 1, column_index: 2, original_bytes: 100, value_ref: None },
-            db::LargeValueCell { row_index: 5, column_index: 6, original_bytes: 200, value_ref: None },
+            db::LargeValueCell {
+                row_index: 1,
+                column_index: 2,
+                original_bytes: 100,
+                pending_decode: None,
+                value_ref: None,
+            },
+            db::LargeValueCell {
+                row_index: 5,
+                column_index: 6,
+                original_bytes: 200,
+                pending_decode: None,
+                value_ref: None,
+            },
         ];
 
         assert_eq!(
             merge_large_value_cells(driver_cells, server_cells),
             vec![
-                db::LargeValueCell { row_index: 1, column_index: 2, original_bytes: 100, value_ref: None },
-                db::LargeValueCell { row_index: 3, column_index: 4, original_bytes: 20, value_ref: None },
-                db::LargeValueCell { row_index: 5, column_index: 6, original_bytes: 200, value_ref: None },
+                db::LargeValueCell {
+                    row_index: 1,
+                    column_index: 2,
+                    original_bytes: 100,
+                    pending_decode: None,
+                    value_ref: None
+                },
+                db::LargeValueCell {
+                    row_index: 3,
+                    column_index: 4,
+                    original_bytes: 20,
+                    pending_decode: None,
+                    value_ref: None
+                },
+                db::LargeValueCell {
+                    row_index: 5,
+                    column_index: 6,
+                    original_bytes: 200,
+                    pending_decode: None,
+                    value_ref: None
+                },
             ]
         );
     }
 
     #[test]
     fn large_value_cell_merge_preserves_single_source_inputs() {
-        let driver_cell = db::LargeValueCell { row_index: 1, column_index: 2, original_bytes: 10, value_ref: None };
-        let server_cell = db::LargeValueCell { row_index: 3, column_index: 4, original_bytes: 20, value_ref: None };
+        let driver_cell = db::LargeValueCell {
+            row_index: 1,
+            column_index: 2,
+            original_bytes: 10,
+            pending_decode: None,
+            value_ref: None,
+        };
+        let server_cell = db::LargeValueCell {
+            row_index: 3,
+            column_index: 4,
+            original_bytes: 20,
+            pending_decode: None,
+            value_ref: None,
+        };
 
         assert_eq!(merge_large_value_cells(vec![driver_cell.clone()], Vec::new()), vec![driver_cell]);
         assert_eq!(merge_large_value_cells(Vec::new(), vec![server_cell.clone()]), vec![server_cell]);
@@ -10345,10 +12763,22 @@ for line in sys.stdin:
     fn large_value_cell_merge_handles_large_disjoint_inputs() {
         const CELL_COUNT: usize = 100_000;
         let driver_cells = (0..CELL_COUNT)
-            .map(|row_index| db::LargeValueCell { row_index, column_index: 0, original_bytes: 10, value_ref: None })
+            .map(|row_index| db::LargeValueCell {
+                row_index,
+                column_index: 0,
+                original_bytes: 10,
+                pending_decode: None,
+                value_ref: None,
+            })
             .collect();
         let server_cells = (0..CELL_COUNT)
-            .map(|row_index| db::LargeValueCell { row_index, column_index: 1, original_bytes: 20, value_ref: None })
+            .map(|row_index| db::LargeValueCell {
+                row_index,
+                column_index: 1,
+                original_bytes: 20,
+                pending_decode: None,
+                value_ref: None,
+            })
             .collect();
 
         let merged = merge_large_value_cells(driver_cells, server_cells);
@@ -10409,6 +12839,69 @@ for line in sys.stdin:
         let mut other = test_connection_config(DatabaseType::Jdbc);
         other.connection_string = Some("jdbc:h2:mem:test".to_string());
         assert_eq!(statement_split_database_type(&other), DatabaseType::Jdbc);
+    }
+
+    // #13514: a generic JDBC connection to SQL Server splits with the SQL Server
+    // rules, so the reported TRY/CATCH script keeps its batch whole while the
+    // leading `SET` stays its own statement. Other JDBC configs stay on the
+    // plain `Jdbc` profile.
+    #[test]
+    fn jdbc_sqlserver_execution_plan_keeps_control_flow_batches_whole() {
+        let mut sqlserver = test_connection_config(DatabaseType::Jdbc);
+        sqlserver.connection_string = Some("jdbc:sqlserver://127.0.0.1:1433;databaseName=demo".to_string());
+        assert_eq!(statement_split_database_type(&sqlserver), DatabaseType::SqlServer);
+
+        let sql = "SET XACT_ABORT ON;\n\
+                   BEGIN TRY\n\
+                   BEGIN TRANSACTION;\n\
+                   UPDATE dbo.Documents SET Deleted = 0 WHERE Deleted = 1;\n\
+                   COMMIT TRANSACTION;\n\
+                   END TRY\n\
+                   BEGIN CATCH\n\
+                   IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\n\
+                   THROW;\n\
+                   END CATCH;";
+        let block = &sql[sql.find("BEGIN TRY").unwrap()..];
+
+        let plan = query_execution_plan(sql, Some(statement_split_database_type(&sqlserver)), false);
+        assert_eq!(plan.statements, vec!["SET XACT_ABORT ON".to_string(), block.to_string()]);
+
+        let mut other = test_connection_config(DatabaseType::Jdbc);
+        other.connection_string = Some("jdbc:h2:mem:test".to_string());
+        let plan = query_execution_plan("SELECT 1; SELECT 2;", Some(statement_split_database_type(&other)), false);
+        assert_eq!(plan.statements, vec!["SELECT 1", "SELECT 2"]);
+
+        let mut postgres = test_connection_config(DatabaseType::Jdbc);
+        postgres.connection_string = Some("jdbc:postgresql://127.0.0.1:5432/demo".to_string());
+        assert_eq!(statement_split_database_type(&postgres), DatabaseType::Postgres);
+
+        let mut mysql = test_connection_config(DatabaseType::Jdbc);
+        mysql.connection_string = Some("jdbc:mysql://127.0.0.1:3306/demo".to_string());
+        assert_eq!(statement_split_database_type(&mysql), DatabaseType::Mysql);
+
+        let mut doris_via_mysql_url = test_connection_config(DatabaseType::Jdbc);
+        doris_via_mysql_url.driver_profile = Some("doris".to_string());
+        doris_via_mysql_url.connection_string = Some("jdbc:mysql://127.0.0.1:9030/demo".to_string());
+        assert_eq!(statement_split_database_type(&doris_via_mysql_url), DatabaseType::Jdbc);
+
+        let mut clickhouse = test_connection_config(DatabaseType::Jdbc);
+        clickhouse.connection_string = Some("jdbc:clickhouse://127.0.0.1:8123/default".to_string());
+        assert_eq!(statement_split_database_type(&clickhouse), DatabaseType::ClickHouse);
+
+        let mut clickhouse_wrapper = test_connection_config(DatabaseType::Jdbc);
+        clickhouse_wrapper.connection_string = Some("jdbc:clickhouse://127.0.0.1:8123/default".to_string());
+        clickhouse_wrapper.jdbc_driver_class = Some("com.example.WrappedDriver".to_string());
+        assert_eq!(statement_split_database_type(&clickhouse_wrapper), DatabaseType::ClickHouse);
+
+        let mut clickhouse_driver = test_connection_config(DatabaseType::Jdbc);
+        clickhouse_driver.connection_string = Some("jdbc:vendor://127.0.0.1:8123/default".to_string());
+        clickhouse_driver.jdbc_driver_class = Some("com.clickhouse.jdbc.ClickHouseDriver".to_string());
+        assert_eq!(statement_split_database_type(&clickhouse_driver), DatabaseType::ClickHouse);
+
+        let mut jtds = test_connection_config(DatabaseType::Jdbc);
+        jtds.connection_string = Some("jdbc:jtds:sqlserver://127.0.0.1:1433/demo".to_string());
+        jtds.jdbc_driver_class = Some("net.sourceforge.jtds.jdbc.Driver".to_string());
+        assert_eq!(statement_split_database_type(&jtds), DatabaseType::SqlServer);
     }
 
     #[test]
@@ -10711,6 +13204,7 @@ for line in sys.stdin:
                 row_index: 0,
                 column_index: 0,
                 original_bytes: SERVER_LARGE_VALUE_UNKNOWN_BYTES,
+                pending_decode: None,
                 value_ref: Some("original-ref".to_string()),
             }]
         );
@@ -10833,6 +13327,59 @@ for line in sys.stdin:
         assert!(postgres_preview_fallback_retry_sql(&QueryExecutionOptions::default(), error, sql).is_none());
     }
 
+    #[test]
+    fn preview_missing_left_function_retry_rewrites_generated_mysql_previews() {
+        let options = QueryExecutionOptions { table_data_preview: true, ..Default::default() };
+        let sql = concat!(
+            "SELECT `id`, LEFT(`Words`, 101) AS `Words`, ",
+            "CONCAT('T:100:', LENGTH(`Words`)) AS `__DBX_LARGE_VALUE_BYTES_T_1` FROM `vocab` LIMIT 100"
+        );
+        let error = "Server error: `ERROR 32900 (HY000): function left(json, integer) does not exist'";
+
+        assert_eq!(
+            preview_missing_left_function_fallback_sql(&options, error, sql).as_deref(),
+            Some(
+                "SELECT `id`, `Words` AS `Words`, CONCAT('T:100:', LENGTH(`Words`)) AS `__DBX_LARGE_VALUE_BYTES_T_1` FROM `vocab` LIMIT 100"
+            )
+        );
+
+        // User SQL without the generated marker is never rewritten, unrelated
+        // errors never trigger a retry, and the data-grid flag is required.
+        assert!(
+            preview_missing_left_function_fallback_sql(&options, error, "SELECT LEFT(Words, 100) FROM vocab").is_none()
+        );
+        assert!(preview_missing_left_function_fallback_sql(&options, "ERROR: syntax error", sql).is_none());
+        assert!(preview_missing_left_function_fallback_sql(&QueryExecutionOptions::default(), error, sql).is_none());
+
+        // MatrixOne-style servers phrase the same missing overload differently (#16799).
+        let matrixone_error = "ERROR 20203 (HY000): invalid argument function left, bad value [JSON BIGINT]";
+        assert_eq!(
+            preview_missing_left_function_fallback_sql(&options, matrixone_error, sql).as_deref(),
+            Some(
+                "SELECT `id`, `Words` AS `Words`, CONCAT('T:100:', LENGTH(`Words`)) AS `__DBX_LARGE_VALUE_BYTES_T_1` FROM `vocab` LIMIT 100"
+            )
+        );
+        assert!(preview_missing_left_function_fallback_sql(
+            &options,
+            matrixone_error,
+            "SELECT LEFT(Words, 100) FROM vocab"
+        )
+        .is_none());
+
+        // The generated JSON preview is `LEFT(CAST(col AS CHAR), n)`, so the retry
+        // keeps the cast but drops the wrapper.
+        let json_sql = concat!(
+            "SELECT `id`, LEFT(CAST(`payload` AS CHAR), 4195) AS `payload`, ",
+            "CONCAT('T:4194:', LENGTH(CAST(`payload` AS CHAR))) AS `__DBX_LARGE_VALUE_BYTES_J_1` FROM `drawing_source` LIMIT 500"
+        );
+        assert_eq!(
+            preview_missing_left_function_fallback_sql(&options, matrixone_error, json_sql).as_deref(),
+            Some(
+                "SELECT `id`, CAST(`payload` AS CHAR) AS `payload`, CONCAT('T:4194:', LENGTH(CAST(`payload` AS CHAR))) AS `__DBX_LARGE_VALUE_BYTES_J_1` FROM `drawing_source` LIMIT 500"
+            )
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn external_driver_preview_retry_preserves_marker_truncation() {
@@ -10915,6 +13462,7 @@ for line in sys.stdin:
                 row_index: 0,
                 column_index: 1,
                 original_bytes: SERVER_LARGE_VALUE_UNKNOWN_BYTES,
+                pending_decode: None,
                 value_ref: None
             }]
         );
@@ -10952,7 +13500,30 @@ for line in sys.stdin:
         std::fs::write(
             &executable,
             format!(
-                "#!/bin/sh\nwhile IFS= read -r line; do\n  id=$(printf '%s' \"$line\" | sed -E 's/.*\"id\":([0-9]+).*/\\1/')\n  case \"$line\" in\n    *'\"method\":\"executeInManualTransaction\"'*)\n      echo executeInManualTransaction >> '{}'\n      printf '{{\"id\":%s,\"result\":{{\"columns\":[\"value\"],\"column_types\":[],\"column_sortables\":[],\"rows\":[[42]],\"affected_rows\":0,\"execution_time_ms\":1,\"truncated\":false,\"session_id\":null,\"has_more\":false}}}}\\n' \"$id\"\n      ;;\n    *'\"method\":\"beginManualTransaction\"'*)\n      echo beginManualTransaction >> '{}'\n      printf '{{\"id\":%s,\"result\":{{\"ok\":true}}}}\\n' \"$id\"\n      ;;\n    *'\"method\":\"commitManualTransaction\"'*)\n      echo commitManualTransaction >> '{}'\n      printf '{{\"id\":%s,\"result\":{{\"ok\":true}}}}\\n' \"$id\"\n      ;;\n  esac\ndone\n",
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *'"method":"executeInManualTransaction"'*)
+      echo executeInManualTransaction >> '{}'
+      printf '{{"id":%s,"result":{{"columns":["value"],"column_types":[],"column_sortables":[],"rows":[[42]],"affected_rows":0,"execution_time_ms":1,"truncated":false,"session_id":null,"has_more":false}}}}\n' "$id"
+      ;;
+    *'"method":"beginManualTransaction"'*)
+      echo beginManualTransaction >> '{}'
+      printf '{{"id":%s,"result":{{"ok":true}}}}\n' "$id"
+      ;;
+    *'"method":"read_large_value_chunk"'*|*'"method":"release_large_value"'*)
+      echo lob >> '{}'
+      printf '{{"id":%s,"result":{{"status":"ok","data":"original","next_offset":8,"eof":true,"value_kind":"text"}}}}\n' "$id"
+      ;;
+    *'"method":"commitManualTransaction"'*)
+      echo commitManualTransaction >> '{}'
+      printf '{{"id":%s,"result":{{"ok":true}}}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+                calls.display(),
                 calls.display(),
                 calls.display(),
                 calls.display()
@@ -11028,6 +13599,7 @@ for line in sys.stdin:
         state.transaction_sessions.write().await.insert(
             "txn-test".to_string(),
             TransactionSession {
+                mysql_data_charset: None,
                 sqlserver: None,
                 connection: Arc::new(tokio::sync::Mutex::new(TxnConnection::ExternalDriver {
                     session,
@@ -11038,6 +13610,7 @@ for line in sys.stdin:
                 })),
                 pool_key: pool_key.to_string(),
                 last_activity: std::time::Instant::now(),
+                idle_timeout: std::time::Duration::from_secs(MANUAL_TRANSACTION_IDLE_TIMEOUT_SECS),
                 busy: false,
                 snapshot_rotation_safe: true,
                 connection_id: "jdbc-conn".to_string(),
@@ -11049,11 +13622,45 @@ for line in sys.stdin:
         let results =
             execute_in_manual_transaction(&state, "txn-test", "SELECT 42", "dbx_test", None, Some(10)).await.unwrap();
         assert_eq!(results[0].rows, vec![vec![serde_json::json!(42)]]);
+        let request: LargeValueRequest = serde_json::from_value(serde_json::json!({
+            "connectionId":"jdbc-conn", "database":"dbx_test", "txnSessionId":"txn-test",
+            "valueRef":"original-ref", "offset":0, "limit":4096
+        }))
+        .unwrap();
+        for release in [false, true] {
+            let mut other_connection = request.clone();
+            other_connection.connection_id = "other-connection".into();
+            assert_eq!(
+                request_large_value(&state, other_connection, release).await.unwrap_err(),
+                "LOB transaction context expired or busy"
+            );
+            state.transaction_sessions.write().await.get_mut("txn-test").unwrap().busy = true;
+            assert_eq!(
+                request_large_value(&state, request.clone(), release).await.unwrap_err(),
+                "LOB transaction context expired or busy"
+            );
+            state.transaction_sessions.write().await.get_mut("txn-test").unwrap().busy = false;
+            state.transaction_sessions.write().await.get_mut("txn-test").unwrap().last_activity =
+                std::time::Instant::now() - Duration::from_secs(MANUAL_TRANSACTION_IDLE_TIMEOUT_SECS + 1);
+            assert_eq!(
+                request_large_value(&state, request.clone(), release).await.unwrap_err(),
+                "LOB transaction context expired or busy"
+            );
+            state.transaction_sessions.write().await.get_mut("txn-test").unwrap().last_activity =
+                std::time::Instant::now();
+            assert_eq!(request_large_value(&state, request.clone(), release).await.unwrap()["data"], "original");
+        }
         commit_manual_transaction(&state, "txn-test").await.unwrap();
         assert!(state.pool_handle(pool_key).await.is_none());
+        for release in [false, true] {
+            assert_eq!(
+                request_large_value(&state, request.clone(), release).await.unwrap_err(),
+                MANUAL_TRANSACTION_SESSION_NOT_FOUND_ERROR
+            );
+        }
         assert_eq!(
             std::fs::read_to_string(&calls).unwrap(),
-            "beginManualTransaction\nexecuteInManualTransaction\ncommitManualTransaction\n"
+            "beginManualTransaction\nexecuteInManualTransaction\nlob\nlob\ncommitManualTransaction\n"
         );
 
         state.shutdown(Duration::from_secs(1)).await;
@@ -11191,14 +13798,14 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn oceanbase_mysql_session_timeout_sql_uses_connection_timeout_by_default() {
+    fn oceanbase_mysql_session_timeout_sql_replaces_a_previous_read_deadline_when_unlimited() {
         let mut config = test_connection_config(DatabaseType::Mysql);
         config.driver_profile = Some("oceanbase".to_string());
         config.query_timeout_secs = 300_000;
 
         assert_eq!(
             oceanbase_mysql_session_timeout_sql(Some(&config), None),
-            Some("SET ob_query_timeout = 300000000000".to_string())
+            Some("SET ob_query_timeout = 3216672000000000".to_string())
         );
     }
 
@@ -11209,7 +13816,7 @@ for line in sys.stdin:
         config.query_timeout_secs = 30;
 
         assert_eq!(
-            oceanbase_mysql_session_timeout_sql(Some(&config), Some(600)),
+            oceanbase_mysql_session_timeout_sql(Some(&config), Some(Duration::from_secs(600))),
             Some("SET ob_query_timeout = 600000000".to_string())
         );
     }
@@ -11218,7 +13825,7 @@ for line in sys.stdin:
     fn oceanbase_mysql_session_timeout_sql_skips_plain_mysql() {
         let config = test_connection_config(DatabaseType::Mysql);
 
-        assert_eq!(oceanbase_mysql_session_timeout_sql(Some(&config), Some(600)), None);
+        assert_eq!(oceanbase_mysql_session_timeout_sql(Some(&config), Some(Duration::from_secs(600))), None);
     }
 
     #[tokio::test]
@@ -11231,8 +13838,10 @@ for line in sys.stdin:
             Ok(db::QueryResult {
                 columns: vec![],
                 column_types: Vec::new(),
+                deferred_large_value_cells: Vec::new(),
                 column_sortables: vec![],
                 spatial_columns: vec![],
+                raw_key_cells: Vec::new(),
                 spatial_values: vec![],
                 rows: vec![],
                 affected_rows: 0,
@@ -11258,8 +13867,10 @@ for line in sys.stdin:
             Ok(db::QueryResult {
                 columns: vec![],
                 column_types: Vec::new(),
+                deferred_large_value_cells: Vec::new(),
                 column_sortables: vec![],
                 spatial_columns: vec![],
+                raw_key_cells: Vec::new(),
                 spatial_values: vec![],
                 rows: vec![],
                 affected_rows: 0,
@@ -11548,6 +14159,20 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn mysql_browser_metadata_timeout_does_not_reconnect_or_discard_pool() {
+        for error in [
+            "MySQL browser metadata timed out after 5s; query cancelled",
+            "MySQL browser metadata timed out after 5s; cancellation failed: MySQL KILL QUERY timed out",
+            "MySQL browser metadata timed out after 5s; cancellation failed: connection reset by peer",
+        ] {
+            assert!(!is_connection_error(error), "{error}");
+            assert_eq!(pool_error_action(Some(DatabaseType::Mysql), error), PoolErrorAction::Keep);
+        }
+        assert!(is_connection_error("MySQL connection timed out (5s)"));
+        assert!(is_connection_error("connection reset by peer"));
+    }
+
+    #[test]
     fn is_connection_error_distinguishes_checkout_saturation_from_connection_timeouts() {
         // deadpool-postgres PoolError::Timeout messages (contain "pool" + "timeout" but not "timed out")
         assert!(is_connection_error("pool wait timeout"));
@@ -11638,6 +14263,54 @@ for line in sys.stdin:
     }
 
     #[test]
+    fn mysql_batch_retries_only_read_only_connection_failures_without_results() {
+        let connection_error = ExecuteMultiResult::execution_error(error_query_result(
+            "Server error: `ERROR 1105 (HY000): execute in stream query error: write: broken pipe`".to_string(),
+        ));
+        let read = vec!["SELECT * FROM t".to_string()];
+        assert!(should_retry_mysql_batch_after_connection_error(
+            Some(DatabaseType::Mysql),
+            &read,
+            std::slice::from_ref(&connection_error),
+            false,
+        ));
+
+        // A write is never replayed from a connection error: the server may
+        // have applied it before the socket died.
+        let write = vec!["UPDATE t SET v = 1".to_string()];
+        assert!(!should_retry_mysql_batch_after_connection_error(
+            Some(DatabaseType::Mysql),
+            &write,
+            std::slice::from_ref(&connection_error),
+            false,
+        ));
+
+        // A batch that already returned a result must not replay: the caller
+        // would see that statement twice.
+        let results = vec![ExecuteMultiResult::success_with_index(empty_query_result(0), 0), connection_error.clone()];
+        assert!(!should_retry_mysql_batch_after_connection_error(Some(DatabaseType::Mysql), &read, &results, false,));
+
+        // A regular SQL error is not a stale connection and must surface as-is.
+        let sql_error = ExecuteMultiResult::execution_error(error_query_result(
+            "You have an error in your SQL syntax; check the manual".to_string(),
+        ));
+        assert!(!should_retry_mysql_batch_after_connection_error(
+            Some(DatabaseType::Mysql),
+            &read,
+            std::slice::from_ref(&sql_error),
+            false,
+        ));
+
+        // Cancellation wins over every retry condition.
+        assert!(!should_retry_mysql_batch_after_connection_error(
+            Some(DatabaseType::Mysql),
+            &read,
+            std::slice::from_ref(&connection_error),
+            true,
+        ));
+    }
+
+    #[test]
     fn external_driver_query_params_include_database_and_schema_context() {
         let config = ConnectionConfig {
             oracle_oci_nls_lang: None,
@@ -11663,13 +14336,18 @@ for line in sys.stdin:
             show_system_schemas: false,
             sidebar_auto_load_all_tables: false,
             show_database_links: None,
+            show_native_jobs: None,
+            show_user_admin: None,
             attached_databases: Vec::new(),
             init_script: None,
             color: None,
             transport_layers: Vec::new(),
             connect_timeout_secs: 5,
             query_timeout_secs: 30,
+            write_timeout_secs: 0,
             idle_timeout_secs: 60,
+            manual_transaction_timeout_secs: 300,
+            idle_disconnect_secs: 0,
             keepalive_interval_secs: 0,
             ssl: false,
             ca_cert_path: String::new(),
@@ -11707,6 +14385,7 @@ for line in sys.stdin:
             is_production: false,
             production_databases: vec![],
             production_badge_scope: None,
+            watermark: None,
             database_info: None,
         };
 
@@ -11732,6 +14411,22 @@ for line in sys.stdin:
         assert_eq!(params["fetchSize"], 250);
         assert_eq!(params["rowOffset"], 100);
         assert_eq!(params["timeoutSecs"], 600);
+    }
+
+    #[test]
+    fn agent_execute_query_params_mark_only_flagged_metadata_reads() {
+        // The Oracle agent skips DBMS_OUTPUT capture and may reuse the session schema only
+        // for flagged reads, so ordinary queries must never carry the flag.
+        let plain =
+            agent_execute_query_params("SELECT 1 FROM DUAL", None, Some("APP"), QueryExecutionOptions::default());
+        assert!(plain.get("skipServerOutput").is_none());
+        let metadata = agent_execute_query_params(
+            "SELECT OWNER FROM ALL_OBJECTS",
+            None,
+            Some("APP"),
+            QueryExecutionOptions { skip_server_output: true, ..Default::default() },
+        );
+        assert_eq!(metadata["skipServerOutput"], serde_json::json!(true));
     }
 
     #[test]
@@ -11779,6 +14474,320 @@ for line in sys.stdin:
         assert_eq!(schema_for_execution_context(Some(DatabaseType::SqlServer), Some("dbo")), None);
         assert_eq!(schema_for_execution_context(Some(DatabaseType::Oracle), Some("APP")), Some("APP"));
         assert_eq!(schema_for_execution_context(None, Some("APP")), Some("APP"));
+    }
+
+    #[test]
+    fn execution_schema_context_drops_only_empty_string_and_preserves_whitespace_names() {
+        assert_eq!(normalize_execution_schema(None), None);
+        assert_eq!(normalize_execution_schema(Some("")), None);
+        assert_eq!(normalize_execution_schema(Some(" ")), Some(" "));
+        assert_eq!(normalize_execution_schema(Some("  \t\r\n ")), Some("  \t\r\n "));
+        assert_eq!(normalize_execution_schema(Some("public")), Some("public"));
+        assert_eq!(normalize_execution_schema(Some("\u{2003}app\u{2003}")), Some("\u{2003}app\u{2003}"));
+        assert_eq!(schema_for_execution_context(Some(DatabaseType::Postgres), Some("")), None);
+        assert_eq!(schema_for_execution_context(Some(DatabaseType::Postgres), Some(" ")), Some(" "));
+        assert_eq!(schema_for_execution_context(Some(DatabaseType::Postgres), Some("   ")), Some("   "));
+        assert_eq!(schema_for_execution_context(Some(DatabaseType::Oracle), Some("")), None);
+        assert_eq!(schema_for_execution_context(Some(DatabaseType::Postgres), Some("app")), Some("app"));
+        assert_eq!(schema_for_execution_context(Some(DatabaseType::SqlServer), Some(" ")), None);
+    }
+
+    #[tokio::test]
+    async fn postgres_pool_statement_and_tx_handle_empty_and_quoted_whitespace_schemas() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn pg_error_response(message: &str) -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(b"SERROR\0C42601\0M");
+            payload.extend_from_slice(message.as_bytes());
+            payload.extend_from_slice(b"\0\0");
+            let mut out = vec![b'E'];
+            out.extend_from_slice(&((payload.len() + 4) as u32).to_be_bytes());
+            out.extend_from_slice(&payload);
+            out.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+            out
+        }
+
+        async fn serve_conn(mut socket: tokio::net::TcpStream, recorded: Arc<std::sync::Mutex<Vec<String>>>) {
+            let Ok(startup_len) = socket.read_u32().await else { return };
+            let mut startup = vec![0_u8; startup_len.saturating_sub(4) as usize];
+            if socket.read_exact(&mut startup).await.is_err() {
+                return;
+            }
+            if socket
+                .write_all(&[
+                    b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'K', 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 2, b'Z', 0, 0, 0, 5, b'I',
+                ])
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let mut pending = Vec::new();
+            let mut batch_error: Option<String> = None;
+            loop {
+                let mut tag = [0_u8; 1];
+                if socket.read_exact(&mut tag).await.is_err() {
+                    break;
+                }
+                let Ok(len) = socket.read_u32().await else { break };
+                let mut body = vec![0_u8; len.saturating_sub(4) as usize];
+                if socket.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                match tag[0] {
+                    b'X' => break,
+                    b'Q' => {
+                        let sql = body
+                            .split(|byte| *byte == 0)
+                            .next()
+                            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                            .unwrap_or_default();
+                        if !sql.trim().is_empty() {
+                            recorded.lock().unwrap().push(sql.clone());
+                        }
+                        let reply = if sql.contains(r#""""#) {
+                            pg_error_response(r#"zero-length delimited identifier at or near """""#)
+                        } else if sql.trim_start().to_ascii_uppercase().starts_with("SELECT") {
+                            pg_error_response("probe unavailable")
+                        } else if sql.trim().is_empty() {
+                            vec![b'I', 0, 0, 0, 4, b'Z', 0, 0, 0, 5, b'I']
+                        } else {
+                            let tag_bytes = b"OK\0";
+                            let mut out = vec![b'C'];
+                            out.extend_from_slice(&((tag_bytes.len() + 4) as u32).to_be_bytes());
+                            out.extend_from_slice(tag_bytes);
+                            out.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                            out
+                        };
+                        if socket.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                    }
+                    b'P' => {
+                        let mut parts = body.split(|byte| *byte == 0);
+                        let _stmt_name = parts.next();
+                        let sql =
+                            parts.next().map(|bytes| String::from_utf8_lossy(bytes).into_owned()).unwrap_or_default();
+                        recorded.lock().unwrap().push(sql.clone());
+                        if sql.contains(r#""""#) {
+                            batch_error = Some(r#"zero-length delimited identifier at or near """""#.to_string());
+                        } else if sql.trim_start().to_ascii_uppercase().starts_with("SELECT") {
+                            batch_error = Some("probe unavailable".to_string());
+                        } else {
+                            pending.extend_from_slice(&[b'1', 0, 0, 0, 4]);
+                        }
+                    }
+                    b'B' if batch_error.is_none() => pending.extend_from_slice(&[b'2', 0, 0, 0, 4]),
+                    b'D' if batch_error.is_none() => {
+                        if body.first() == Some(&b'S') {
+                            pending.extend_from_slice(&[b't', 0, 0, 0, 6, 0, 0]);
+                        }
+                        pending.extend_from_slice(&[b'n', 0, 0, 0, 4]);
+                    }
+                    b'E' if batch_error.is_none() => {
+                        let tag_bytes = b"OK\0";
+                        pending.push(b'C');
+                        pending.extend_from_slice(&((tag_bytes.len() + 4) as u32).to_be_bytes());
+                        pending.extend_from_slice(tag_bytes);
+                    }
+                    b'C' if batch_error.is_none() => pending.extend_from_slice(&[b'3', 0, 0, 0, 4]),
+                    b'S' => {
+                        let reply = match batch_error.take() {
+                            Some(message) => pg_error_response(&message),
+                            None => {
+                                let mut out = std::mem::take(&mut pending);
+                                out.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'I']);
+                                out
+                            }
+                        };
+                        pending.clear();
+                        if socket.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let stop = CancellationToken::new();
+        let server_stop = stop.clone();
+        let server_recorded = recorded.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = server_stop.cancelled() => break,
+                    accepted = listener.accept() => match accepted {
+                        Ok((socket, _)) => {
+                            tokio::spawn(serve_conn(socket, server_recorded.clone()));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+
+        let url = format!("postgres://postgres@127.0.0.1:{port}/postgres?sslmode=disable");
+        let pool = db::postgres::connect_with_max_connections(&url, Duration::from_secs(2), 1)
+            .await
+            .expect("connect mock postgres");
+        let rename_sql = r#"ALTER SCHEMA "old_schema" RENAME TO "new_schema";"#;
+
+        execute_postgres_pool_statement(
+            &pool,
+            Some(DatabaseType::Postgres),
+            Some(""),
+            rename_sql,
+            None,
+            false,
+            QueryExecutionMode::Simple,
+            None,
+            DbOperationBudget::with_defaults(),
+            None,
+        )
+        .await
+        .expect("empty schema executes via pool statement without SET search_path");
+
+        execute_postgres_pool_statement(
+            &pool,
+            Some(DatabaseType::Postgres),
+            None,
+            rename_sql,
+            None,
+            false,
+            QueryExecutionMode::Simple,
+            None,
+            DbOperationBudget::with_defaults(),
+            None,
+        )
+        .await
+        .expect("missing schema executes via pool statement without SET search_path");
+
+        exec_tx_pg_inner(
+            pool.clone(),
+            Some(DatabaseType::Postgres),
+            &[rename_sql.to_string()],
+            Some(""),
+            std::time::Instant::now(),
+            DbOperationBudget::with_defaults(),
+            None,
+        )
+        .await
+        .expect("empty schema executes via PG transaction without SET/RESET search_path");
+
+        {
+            let client = pool.get().await.expect("checkout client for empty snapshot rotation");
+            let mut conn = TxnConnection::Postgres(Box::new(client));
+            rotate_clean_read_only_snapshot(&mut conn, Some(""))
+                .await
+                .expect("empty schema snapshot rotation skips SET LOCAL search_path");
+        }
+
+        let statements: Vec<String> = recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| !sql.starts_with("SELECT pg_backend_pid()"))
+            .cloned()
+            .collect();
+        assert!(
+            statements.iter().all(|sql| !sql.to_ascii_lowercase().contains("search_path")),
+            "empty/missing schema must never emit SET or RESET search_path: {statements:?}"
+        );
+        assert_eq!(statements.iter().filter(|sql| sql.as_str() == rename_sql).count(), 3);
+
+        // Quoted whitespace-only schema `" "` is a valid PostgreSQL schema and
+        // must remain active across ordinary queries, read-only transactions,
+        // batch transactions, and manual transaction snapshot rotation.
+        recorded.lock().unwrap().clear();
+        execute_postgres_pool_statement(
+            &pool,
+            Some(DatabaseType::Postgres),
+            Some(" "),
+            rename_sql,
+            None,
+            false,
+            QueryExecutionMode::Simple,
+            None,
+            DbOperationBudget::with_defaults(),
+            None,
+        )
+        .await
+        .expect("quoted whitespace schema sets and resets search_path in normal query");
+        let simple_whitespace = recorded.lock().unwrap().clone();
+        assert!(
+            simple_whitespace.iter().any(|sql| sql == r#"SET search_path TO " ", public"#),
+            "expected SET search_path for quoted whitespace schema query: {simple_whitespace:?}"
+        );
+        assert!(
+            simple_whitespace.iter().any(|sql| sql == "RESET search_path"),
+            "expected RESET search_path after quoted whitespace schema query: {simple_whitespace:?}"
+        );
+
+        recorded.lock().unwrap().clear();
+        execute_postgres_pool_statement(
+            &pool,
+            Some(DatabaseType::Postgres),
+            Some(" "),
+            rename_sql,
+            None,
+            false,
+            QueryExecutionMode::PostgresReadOnlyTransaction,
+            None,
+            DbOperationBudget::with_defaults(),
+            None,
+        )
+        .await
+        .expect("quoted whitespace schema sets LOCAL search_path in read-only transaction");
+        let ro_whitespace = recorded.lock().unwrap().clone();
+        assert!(
+            ro_whitespace.iter().any(|sql| sql == r#"SET LOCAL search_path TO " ", public"#),
+            "expected SET LOCAL search_path for read-only quoted whitespace schema: {ro_whitespace:?}"
+        );
+
+        recorded.lock().unwrap().clear();
+        exec_tx_pg_inner(
+            pool.clone(),
+            Some(DatabaseType::Postgres),
+            &[rename_sql.to_string()],
+            Some(" "),
+            std::time::Instant::now(),
+            DbOperationBudget::with_defaults(),
+            None,
+        )
+        .await
+        .expect("quoted whitespace schema sets and resets search_path in PG transaction");
+        let tx_whitespace = recorded.lock().unwrap().clone();
+        assert!(
+            tx_whitespace.iter().any(|sql| sql == r#"SET search_path TO " ""#),
+            "expected SET search_path for quoted whitespace schema transaction: {tx_whitespace:?}"
+        );
+        assert!(
+            tx_whitespace.iter().any(|sql| sql == "RESET search_path"),
+            "expected RESET search_path after quoted whitespace schema transaction: {tx_whitespace:?}"
+        );
+
+        recorded.lock().unwrap().clear();
+        {
+            let client = pool.get().await.expect("checkout client for whitespace snapshot rotation");
+            let mut conn = TxnConnection::Postgres(Box::new(client));
+            rotate_clean_read_only_snapshot(&mut conn, Some(" "))
+                .await
+                .expect("quoted whitespace schema sets LOCAL search_path on snapshot rotation");
+        }
+        let rotate_whitespace = recorded.lock().unwrap().clone();
+        assert!(
+            rotate_whitespace.iter().any(|sql| sql == r#"SET LOCAL search_path TO " ""#),
+            "expected SET LOCAL search_path on snapshot rotation for quoted whitespace schema: {rotate_whitespace:?}"
+        );
+
+        drop(pool);
+        stop.cancel();
+        server.await.unwrap();
     }
 
     #[test]
@@ -12027,6 +15036,8 @@ for line in sys.stdin:
         assert_eq!(parse_drop_database_target("DROP TABLE vaultwarden;"), None);
         assert_eq!(parse_drop_database_target("DROP DATABASE vaultwarden; SELECT 1;"), None);
         assert_eq!(parse_drop_database_target("DROP DATABASE 123bad;"), None);
+        assert_eq!(parse_drop_database_target("INSERT INTO events (id) VALUES (1);"), None);
+        assert_eq!(parse_drop_database_target("INSERT INTO notes (body) VALUES ('drop database later');"), None);
     }
 
     #[test]
@@ -12140,111 +15151,268 @@ for line in sys.stdin:
     #[test]
     fn manual_transaction_classification_pairs_statements_and_fails_closed() {
         // MySQL/PostgreSQL route through the strict sql_risk proof.
-        assert_eq!(classify_manual_transaction_statements(Some(DatabaseType::Mysql), 1, Some("SELECT 1")), vec![true]);
         assert_eq!(
-            classify_manual_transaction_statements(Some(DatabaseType::Postgres), 1, Some("SELECT * FROM users")),
+            classify_manual_transaction_statements(Some(DatabaseType::Mysql), 1, Some("SELECT 1"), None),
+            vec![true]
+        );
+        assert_eq!(
+            classify_manual_transaction_statements(Some(DatabaseType::Postgres), 1, Some("SELECT * FROM users"), None),
             vec![true]
         );
         // GaussDB/openGauss share the PostgreSQL-family proof.
         assert_eq!(
-            classify_manual_transaction_statements(Some(DatabaseType::Gaussdb), 1, Some("SELECT * FROM users")),
+            classify_manual_transaction_statements(Some(DatabaseType::Gaussdb), 1, Some("SELECT * FROM users"), None),
             vec![true]
         );
         assert_eq!(
-            classify_manual_transaction_statements(Some(DatabaseType::OpenGauss), 1, Some("UPDATE users SET x = 1")),
+            classify_manual_transaction_statements(
+                Some(DatabaseType::OpenGauss),
+                1,
+                Some("UPDATE users SET x = 1"),
+                None
+            ),
+            vec![false]
+        );
+        // Kingbase shares the PostgreSQL-family proof.
+        assert_eq!(
+            classify_manual_transaction_statements(Some(DatabaseType::Kingbase), 1, Some("SELECT * FROM users"), None),
+            vec![true]
+        );
+        assert_eq!(
+            classify_manual_transaction_statements(
+                Some(DatabaseType::Kingbase),
+                1,
+                Some("UPDATE users SET x = 1"),
+                None
+            ),
             vec![false]
         );
         // Mixed script: every statement is classified individually.
         assert_eq!(
-            classify_manual_transaction_statements(Some(DatabaseType::Mysql), 2, Some("SELECT 1; DELETE FROM t")),
+            classify_manual_transaction_statements(Some(DatabaseType::Mysql), 2, Some("SELECT 1; DELETE FROM t"), None),
             vec![true, false]
         );
         // Session-state writes fail the proof (SELECT ... INTO @var).
         assert_eq!(
-            classify_manual_transaction_statements(Some(DatabaseType::Mysql), 1, Some("SELECT 1 INTO @x")),
+            classify_manual_transaction_statements(Some(DatabaseType::Mysql), 1, Some("SELECT 1 INTO @x"), None),
             vec![false]
         );
         // Count mismatch, missing classification SQL, non-participating dialects
         // and unknown connections are all fail-closed (no markers).
-        assert!(classify_manual_transaction_statements(Some(DatabaseType::Mysql), 3, Some("SELECT 1")).is_empty());
-        assert!(classify_manual_transaction_statements(Some(DatabaseType::Mysql), 1, None).is_empty());
-        assert!(classify_manual_transaction_statements(Some(DatabaseType::Doris), 1, Some("SELECT 1")).is_empty());
-        assert!(classify_manual_transaction_statements(None, 1, Some("SELECT 1")).is_empty());
+        assert!(classify_manual_transaction_statements(Some(DatabaseType::Mysql), 3, Some("SELECT 1"), None).is_empty());
+        assert!(classify_manual_transaction_statements(Some(DatabaseType::Mysql), 1, None, None).is_empty());
+        assert!(classify_manual_transaction_statements(Some(DatabaseType::Doris), 1, Some("SELECT 1"), None).is_empty());
+        assert!(classify_manual_transaction_statements(None, 1, Some("SELECT 1"), None).is_empty());
         // Oracle/OceanBase-Oracle share the AST proof and keep the pairing
         // behavior; built-in functions are now provable (#11788) while the
         // Oracle guard rails (dblink, sequence pseudocolumns, set operators)
         // still fail the proof.
         assert_eq!(
-            classify_manual_transaction_statements(Some(DatabaseType::Oracle), 1, Some("SELECT * FROM EMP")),
+            classify_manual_transaction_statements(Some(DatabaseType::Oracle), 1, Some("SELECT * FROM EMP"), None),
             vec![true]
         );
         assert_eq!(
-            classify_manual_transaction_statements(Some(DatabaseType::Oracle), 1, Some("SELECT LENGTH(1) FROM dual")),
+            classify_manual_transaction_statements(
+                Some(DatabaseType::Oracle),
+                1,
+                Some("SELECT LENGTH(1) FROM dual"),
+                None
+            ),
             vec![true]
         );
         assert_eq!(
             classify_manual_transaction_statements(
                 Some(DatabaseType::OceanbaseOracle),
                 2,
-                Some("SELECT COUNT(*) FROM EMP; SELECT * FROM EMP@LINK")
+                Some("SELECT COUNT(*) FROM EMP; SELECT * FROM EMP@LINK"),
+                None
             ),
             vec![true, false]
         );
         assert_eq!(
-            classify_manual_transaction_statements(Some(DatabaseType::OceanbaseOracle), 1, Some("DELETE FROM EMP")),
+            classify_manual_transaction_statements(
+                Some(DatabaseType::OceanbaseOracle),
+                1,
+                Some("DELETE FROM EMP"),
+                None
+            ),
+            vec![false]
+        );
+        // Dameng joins the same proof (#15251): ordinary reads stay proven,
+        // while row locking, sequence pseudocolumns and dblinks fail it.
+        assert_eq!(
+            classify_manual_transaction_statements(
+                Some(DatabaseType::Dameng),
+                1,
+                Some("SELECT COUNT(*) FROM EMP"),
+                None
+            ),
+            vec![true]
+        );
+        assert_eq!(
+            classify_manual_transaction_statements(
+                Some(DatabaseType::Dameng),
+                2,
+                Some("SELECT * FROM EMP; SELECT * FROM EMP@LINK"),
+                None
+            ),
+            vec![true, false]
+        );
+        for sql in ["UPDATE EMP SET name = 'x'", "SELECT * FROM EMP FOR UPDATE", "SELECT seq.NEXTVAL FROM dual"] {
+            assert_eq!(
+                classify_manual_transaction_statements(Some(DatabaseType::Dameng), 1, Some(sql), None),
+                vec![false],
+                "expected unproven: {sql}"
+            );
+        }
+    }
+
+    /// A Kingbase connection reports the compatibility mode its server runs in,
+    /// and the execution side splits the script with that mode's profile. The
+    /// classification has to use the same profile: otherwise the two statement
+    /// counts differ, the pairing fails closed and the read-only proof is
+    /// dropped even though nothing about the script was risky.
+    #[test]
+    fn manual_transaction_classification_uses_the_connection_compatibility_mode() {
+        // A MySQL-mode Kingbase connection keeps the routine body whole, so the
+        // execution side runs it as a single statement.
+        let sql = "CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END;";
+        for mode in [Some("mysql"), Some("pg"), None] {
+            let execution_statements =
+                crate::sql::split_sql_statements_for_database_with_compatibility(sql, DatabaseType::Kingbase, mode);
+            let classification = classify_manual_transaction_statements(
+                Some(DatabaseType::Kingbase),
+                execution_statements.len(),
+                Some(sql),
+                mode,
+            );
+            assert_eq!(
+                classification.len(),
+                execution_statements.len(),
+                "the classification must pair with the executed statements in mode {mode:?}"
+            );
+        }
+        // The MySQL profile keeps the routine body whole, so it is one write.
+        assert_eq!(
+            classify_manual_transaction_statements(Some(DatabaseType::Kingbase), 1, Some(sql), Some("mysql")),
             vec![false]
         );
     }
+
+    /// Fake JSON-RPC agent used by the manual-transaction tests. Requests are
+    /// answered from their own thread so a deliberately stalled statement cannot
+    /// block later requests; `HANG_MANUAL_TXN` in the SQL stalls only that reply.
+    const MANUAL_TRANSACTION_FAKE_AGENT_SCRIPT: &str = r#"import json
+import sys
+import threading
+import time
+
+print(json.dumps({"ready": True}), flush=True)
+print_lock = threading.Lock()
+cursor_ids = {"cursor-1"}
+
+def respond(request):
+    method = request.get("method")
+    if method == "close_query_session":
+        cursor_id = request.get("params", {}).get("sessionId")
+        closed = cursor_id in cursor_ids
+        cursor_ids.discard(cursor_id)
+        result = closed
+        with print_lock:
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+        return
+    if method == "execute_query_page":
+        params = request.get("params", {})
+        page_size = int(params.get("pageSize") or 1)
+        rows = [["page-row-" + str(index)] for index in range(1, min(page_size, 2) + 1)]
+        result = {
+            "columns": ["val"],
+            "column_types": [],
+            "column_sortables": [],
+            "rows": rows,
+            "affected_rows": 0,
+            "execution_time_ms": 1,
+            "truncated": False,
+            "session_id": "cursor-1",
+            "has_more": True
+        }
+    elif method == "fetch_query_page":
+        result = {
+            "columns": ["val"],
+            "column_types": [],
+            "column_sortables": [],
+            "rows": [["page-row-3"]],
+            "affected_rows": 0,
+            "execution_time_ms": 1,
+            "truncated": False,
+            "session_id": "cursor-1",
+            "has_more": False
+        }
+    elif method == "execute_query":
+        params = request.get("params", {})
+        sql = params.get("sql", "")
+        if "REQUIRE_APP_SCHEMA" in sql and params.get("schema") != "APP":
+            with print_lock:
+                print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "schema was not forwarded"}}), flush=True)
+            return
+        if "RAISE_FILE_ERROR" in sql:
+            with print_lock:
+                print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32000, "message": "file statement rejected"}}), flush=True)
+            return
+        if "HANG_MANUAL_TXN" in sql:
+            time.sleep(3.0)
+        result = {
+            "columns": ["stmt"],
+            "column_types": [],
+            "column_sortables": [],
+            "rows": [[sql]],
+            "affected_rows": 0,
+            "execution_time_ms": 1,
+            "truncated": False,
+            "session_id": None,
+            "has_more": False
+        }
+    else:
+        # commit_manual_transaction / rollback_manual_transaction / disconnect
+        result = {
+            "columns": ["stmt"],
+            "column_types": [],
+            "column_sortables": [],
+            "rows": [[]],
+            "affected_rows": 0,
+            "execution_time_ms": 1,
+            "truncated": False,
+            "session_id": None,
+            "has_more": False
+        }
+    with print_lock:
+        print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+
+for line in sys.stdin:
+    request = json.loads(line)
+    threading.Thread(target=respond, args=(request,), daemon=True).start()
+"#;
 
     /// Spawns a fake Python agent and registers a manual transaction session in
     /// the app state so `execute_in_manual_transaction_with_options` can run
     /// end to end without a live database.
     async fn manual_transaction_test_state(db_type: DatabaseType) -> (AppState, String, std::path::PathBuf) {
+        manual_transaction_state_with_agent_script(db_type, MANUAL_TRANSACTION_FAKE_AGENT_SCRIPT).await
+    }
+
+    async fn manual_transaction_state_with_agent_script(
+        db_type: DatabaseType,
+        script: &str,
+    ) -> (AppState, String, std::path::PathBuf) {
         use std::io::Write;
 
-        let mut script = tempfile::NamedTempFile::new().unwrap();
-        write!(
-            script,
-            r#"import json
-import sys
-
-print(json.dumps({{"ready": True}}), flush=True)
-for line in sys.stdin:
-    request = json.loads(line)
-    method = request.get("method")
-    if method == "execute_query":
-        params = request.get("params", {{}})
-        sql = params.get("sql", "")
-        if "REQUIRE_APP_SCHEMA" in sql and params.get("schema") != "APP":
-            print(json.dumps({{"jsonrpc": "2.0", "id": request["id"], "error": {{"code": -32000, "message": "schema was not forwarded"}}}}), flush=True)
-            continue
-        if "RAISE_FILE_ERROR" in sql:
-            print(json.dumps({{"jsonrpc": "2.0", "id": request["id"], "error": {{"code": -32000, "message": "file statement rejected"}}}}), flush=True)
-            continue
-        row = [sql]
-    else:
-        # commit_manual_transaction / rollback_manual_transaction / disconnect
-        row = []
-    result = {{
-        "columns": ["stmt"],
-        "column_types": [],
-        "column_sortables": [],
-        "rows": [row],
-        "affected_rows": 0,
-        "execution_time_ms": 1,
-        "truncated": False,
-        "session_id": None,
-        "has_more": False
-    }}
-    print(json.dumps({{"jsonrpc": "2.0", "id": request["id"], "result": result}}), flush=True)
-"#
-        )
-        .unwrap();
-        script.flush().unwrap();
+        let mut script_file = tempfile::NamedTempFile::new().unwrap();
+        write!(script_file, "{script}").unwrap();
+        script_file.flush().unwrap();
 
         let python = if cfg!(windows) { "python" } else { "python3" };
         let client = AgentDriverClient::spawn(
-            AgentLaunchSpec::new(python).with_args([script.path().to_string_lossy().to_string()]),
+            AgentLaunchSpec::new(python).with_args([script_file.path().to_string_lossy().to_string()]),
         )
         .await
         .unwrap();
@@ -12269,6 +15437,7 @@ for line in sys.stdin:
         state.transaction_sessions.write().await.insert(
             txn_session_id.clone(),
             TransactionSession {
+                mysql_data_charset: None,
                 sqlserver: None,
                 connection: Arc::new(tokio::sync::Mutex::new(TxnConnection::Agent {
                     client: Arc::new(crate::db::agent_driver::PooledAgentClient::new(client)),
@@ -12278,6 +15447,7 @@ for line in sys.stdin:
                 })),
                 pool_key: "agent-conn".to_string(),
                 last_activity: std::time::Instant::now(),
+                idle_timeout: std::time::Duration::from_secs(MANUAL_TRANSACTION_IDLE_TIMEOUT_SECS),
                 busy: false,
                 snapshot_rotation_safe: true,
                 connection_id: "agent-conn".to_string(),
@@ -12286,6 +15456,145 @@ for line in sys.stdin:
             },
         );
         (state, txn_session_id, dir)
+    }
+
+    #[tokio::test]
+    async fn manual_transaction_cursor_cleanup_uses_its_owner_without_ending_transaction() {
+        let (state, txn_id, dir) = manual_transaction_test_state(DatabaseType::Oracle).await;
+        assert!(close_manual_transaction_query_session(&state, "other-connection", &txn_id, "cursor-1").await.is_err());
+        assert!(!close_manual_transaction_query_session(&state, "agent-conn", "missing-txn", "cursor-1")
+            .await
+            .unwrap());
+        // Only the held transaction has an Agent. A lookup through the normal
+        // connection pool cannot close this cursor.
+        assert!(close_manual_transaction_query_session(&state, "agent-conn", &txn_id, "cursor-1").await.unwrap());
+        assert!(!close_manual_transaction_query_session(&state, "agent-conn", &txn_id, "cursor-1").await.unwrap());
+        let result = execute_in_manual_transaction_with_options(
+            &state,
+            &txn_id,
+            "SELECT 1 FROM DUAL",
+            "ORCL",
+            Some("APP"),
+            ManualTransactionExecutionOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result[0].result.rows[0][0], "SELECT 1 FROM DUAL");
+        assert!(state.transaction_sessions.read().await.contains_key(&txn_id));
+        rollback_manual_transaction(&state, &txn_id).await.unwrap();
+        assert!(!close_manual_transaction_query_session(&state, "agent-conn", &txn_id, "cursor-1").await.unwrap());
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn manual_transaction_agent_cursor_support_is_agent_only() {
+        let (state, txn_id, dir) = manual_transaction_test_state(DatabaseType::Oracle).await;
+        // The fake Oracle transaction holds an Agent connection, so exports may
+        // page it through an Agent result session.
+        assert!(manual_transaction_supports_agent_cursor(&state, &txn_id).await);
+        assert!(!manual_transaction_supports_agent_cursor(&state, "missing-txn").await);
+
+        // A native transaction connection only pages with SQL.
+        let mysql_state = AppState::new(crate::persistence::test_storage::open(&dir.join("mysql.db")).await.unwrap());
+        let mysql_txn_id = uuid::Uuid::new_v4().to_string();
+        mysql_state.transaction_sessions.write().await.insert(
+            mysql_txn_id.clone(),
+            TransactionSession {
+                mysql_data_charset: None,
+                sqlserver: None,
+                connection: Arc::new(tokio::sync::Mutex::new(TxnConnection::Mysql(None))),
+                pool_key: "mysql-conn".to_string(),
+                last_activity: std::time::Instant::now(),
+                idle_timeout: std::time::Duration::from_secs(60),
+                busy: false,
+                snapshot_rotation_safe: false,
+                connection_id: "mysql-conn".to_string(),
+                database: String::new(),
+                schema: None,
+            },
+        );
+        assert!(!manual_transaction_supports_agent_cursor(&mysql_state, &mysql_txn_id).await);
+
+        rollback_manual_transaction(&state, &txn_id).await.unwrap();
+        drop(mysql_state);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Builds a query-result export request for the fake Agent transaction above.
+    fn manual_transaction_export_request(
+        txn_id: &str,
+        file_path: &std::path::Path,
+        sql: &str,
+        page_size: usize,
+    ) -> crate::data::query_result_export::QueryResultExportRequest {
+        serde_json::from_value(serde_json::json!({
+            "exportId": "export-1",
+            "connectionId": "agent-conn",
+            "database": "ORCL",
+            "schema": "APP",
+            "sql": sql,
+            "queryBaseSql": sql,
+            "databaseType": "oracle",
+            "useAgentCursor": true,
+            "filePath": file_path.to_string_lossy(),
+            "format": "csv",
+            "pageSize": page_size,
+            "txnSessionId": txn_id,
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn oracle_query_result_export_pages_through_the_manual_transaction_cursor() {
+        let (state, txn_id, dir) = manual_transaction_test_state(DatabaseType::Oracle).await;
+        let csv_path = dir.join("cursor-export.csv");
+        // Wildcard projection: no safe ROWNUM wrapper, so the export needs the
+        // Agent result session to reach the second page — inside the transaction.
+        let request = manual_transaction_export_request(&txn_id, &csv_path, "SELECT * FROM APP.EVENTS", 2);
+        let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let progress_sink = progress.clone();
+        crate::data::query_result_export::export_query_result_core(&state, &request, None, move |update| {
+            progress_sink.lock().unwrap().push(update);
+        })
+        .await
+        .expect("manual-transaction export pages through the transaction cursor");
+
+        let csv = std::fs::read_to_string(&csv_path).unwrap();
+        for row in ["page-row-1", "page-row-2", "page-row-3"] {
+            assert!(csv.contains(row), "missing {row} in {csv}");
+        }
+        let terminal = progress.lock().unwrap().last().cloned().unwrap();
+        assert!(matches!(terminal.status, crate::database_export::ExportStatus::Done));
+        assert_eq!(terminal.rows_exported, 3);
+
+        rollback_manual_transaction(&state, &txn_id).await.unwrap();
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn oracle_rownum_bounded_export_runs_once_inside_the_manual_transaction() {
+        let (state, txn_id, dir) = manual_transaction_test_state(DatabaseType::Oracle).await;
+        let csv_path = dir.join("bounded-export.csv");
+        let sql = "SELECT FJFY, JCBW FROM T_YL_JCZD01 WHERE ROWNUM < 2000;";
+        let request = manual_transaction_export_request(&txn_id, &csv_path, sql, 2000);
+        crate::data::query_result_export::export_query_result_core(&state, &request, None, |_| {})
+            .await
+            .expect("ROWNUM-bounded export runs as one bounded transaction execution");
+
+        let csv = std::fs::read_to_string(&csv_path).unwrap();
+        // The fake transaction connection answers the statement itself (no
+        // cursor page fetch), proving the single-execution path was taken. The
+        // transaction executor strips the trailing semicolon, hence the prefix
+        // assertion rather than a byte-for-byte match.
+        assert!(csv.contains("FJFY") && csv.contains("ROWNUM < 2000"), "unexpected export content: {csv}");
+        assert!(!csv.contains("page-row"), "bounded export must not open a cursor: {csv}");
+
+        rollback_manual_transaction(&state, &txn_id).await.unwrap();
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn manual_sql_file_request(session_id: &str) -> crate::sql::SqlFileRequest {
@@ -12301,6 +15610,9 @@ for line in sys.stdin:
             part_cooldown_ms: 0,
             skip_relational_constraints: false,
             failure_log_enabled: true,
+            resolve_includes: false,
+            mysql_disable_autocommit: false,
+            encoding: Default::default(),
         }
     }
 
@@ -12591,6 +15903,182 @@ for line in sys.stdin:
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// #15251: Dameng takes part in the same sticky proven-read-only mechanism,
+    /// so a manual session stays clean for ordinary reads and only dirties on a
+    /// statement the proof cannot clear.
+    #[tokio::test]
+    async fn dameng_manual_transaction_marks_only_proven_read_only_statements() {
+        async fn markers(state: &AppState, txn_session_id: &str, sql: &str) -> Vec<bool> {
+            execute_in_manual_transaction_with_options(
+                state,
+                txn_session_id,
+                sql,
+                "DAMENG",
+                None,
+                ManualTransactionExecutionOptions { classification_sql: Some(sql.to_string()), ..Default::default() },
+            )
+            .await
+            .expect("statement executes through the manual transaction session")
+            .into_iter()
+            .map(|result| result.manual_transaction_proven_read_only)
+            .collect()
+        }
+
+        let (state, txn_session_id, dir) = manual_transaction_test_state(DatabaseType::Dameng).await;
+
+        for sql in [
+            "SELECT * FROM users",
+            "SELECT COUNT(*) FROM users",
+            "SELECT LENGTH(name) FROM users",
+            "SELECT SUM(amount) FROM orders",
+            "SELECT * FROM users WHERE id IN (1, 2, 3)",
+        ] {
+            assert_eq!(markers(&state, &txn_session_id, sql).await, vec![true], "expected proven: {sql}");
+        }
+
+        for sql in [
+            "SELECT my_udf(id) FROM users",
+            "SELECT * FROM users FOR UPDATE",
+            "SELECT seq.NEXTVAL FROM dual",
+            "SELECT * FROM users@LINK",
+            "UPDATE users SET age = 20",
+            // OracleDialect cannot parse flashback syntax; Dameng fails closed
+            // instead of inheriting Oracle's legacy parse-failure fallback.
+            "SELECT * FROM users AS OF TIMESTAMP SYSTIMESTAMP - INTERVAL '1' HOUR",
+        ] {
+            assert_eq!(markers(&state, &txn_session_id, sql).await, vec![false], "expected unproven: {sql}");
+        }
+
+        assert_eq!(
+            markers(&state, &txn_session_id, "SELECT COUNT(*) FROM users; UPDATE users SET age = 20").await,
+            vec![true, false]
+        );
+
+        let proven = execute_in_manual_transaction_with_options(
+            &state,
+            &txn_session_id,
+            "SELECT COUNT(*) FROM users",
+            "DAMENG",
+            None,
+            ManualTransactionExecutionOptions {
+                classification_sql: Some("SELECT COUNT(*) FROM users".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("proven statement executes");
+        assert_eq!(
+            serde_json::to_value(&proven[0]).unwrap()["manual_transaction_proven_read_only"],
+            serde_json::json!(true)
+        );
+
+        assert!(rollback_manual_transaction(&state, &txn_session_id).await.is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #14184: dropping the command future mid-execution — the frontend cancels
+    /// the invoke or the window reloads — must not wedge the session. The fake
+    /// agent stalls one statement, the executing task is aborted to simulate the
+    /// dropped future, and the very next statement must run instead of failing
+    /// with "Transaction session is already executing" forever.
+    #[tokio::test]
+    async fn manual_transaction_busy_flag_clears_when_the_execution_future_is_dropped() {
+        let (state, txn_session_id, dir) = manual_transaction_test_state(DatabaseType::Oracle).await;
+        let state = std::sync::Arc::new(state);
+        let hang_state = state.clone();
+        let hang_session = txn_session_id.clone();
+        let hung = tokio::spawn(async move {
+            execute_in_manual_transaction_with_options(
+                &hang_state,
+                &hang_session,
+                "SELECT HANG_MANUAL_TXN FROM dual",
+                "ORCL",
+                None,
+                ManualTransactionExecutionOptions::default(),
+            )
+            .await
+        });
+
+        // The running execution owns the session: a concurrent run is rejected.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let busy = state
+                .transaction_sessions
+                .read()
+                .await
+                .get(&txn_session_id)
+                .map(|session| session.busy)
+                .unwrap_or(false);
+            if busy {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "execution never claimed the session");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let concurrent = execute_in_manual_transaction_with_options(
+            &state,
+            &txn_session_id,
+            "SELECT 1 FROM dual",
+            "ORCL",
+            None,
+            ManualTransactionExecutionOptions::default(),
+        )
+        .await;
+        assert_eq!(concurrent.unwrap_err(), "Transaction session is already executing");
+
+        // Dropping the executing future (the failure mode behind #14184) used to
+        // leave busy set forever; the guard must release the session instead.
+        hung.abort();
+        let _ = hung.await;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let busy = state
+                .transaction_sessions
+                .read()
+                .await
+                .get(&txn_session_id)
+                .map(|session| session.busy)
+                .unwrap_or(false);
+            if !busy {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "busy flag stayed set after the execution future was dropped"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // The next attempt must not be rejected as "already executing" again.
+        // Depending on the driver, the aborted RPC may have invalidated the
+        // underlying agent client; in that case the error tears the session down
+        // and the frontend's rolled-back-session recovery opens a fresh one.
+        let retry = execute_in_manual_transaction_with_options(
+            &state,
+            &txn_session_id,
+            "SELECT 1 FROM dual",
+            "ORCL",
+            None,
+            ManualTransactionExecutionOptions::default(),
+        )
+        .await;
+        if let Err(error) = &retry {
+            assert!(
+                !error.contains("Transaction session is already executing"),
+                "session stayed busy after the execution future was dropped: {error}"
+            );
+        }
+        let session_still_present = state.transaction_sessions.read().await.contains_key(&txn_session_id);
+        assert!(
+            retry.is_ok() || !session_still_present,
+            "a failed retry must discard the session so the frontend can reopen it"
+        );
+        if session_still_present {
+            assert!(rollback_manual_transaction(&state, &txn_session_id).await.is_ok());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn agent_close_query_session_params_include_session() {
         let params = agent_close_query_session_params("session-1");
@@ -12703,8 +16191,10 @@ for line in sys.stdin:
         let result = db::QueryResult {
             columns: vec!["id".to_string(), "nested".to_string()],
             column_types: Vec::new(),
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![],
             spatial_columns: vec![],
+            raw_key_cells: Vec::new(),
             spatial_values: vec![],
             rows: vec![vec![
                 serde_json::json!(2_041_797_190_226_354_178_i64),
@@ -12737,8 +16227,10 @@ for line in sys.stdin:
                 "note".to_string(),
             ],
             column_types: vec!["integer".to_string(), "text".to_string(), "bigint".to_string(), "text".to_string()],
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![true, true, true, true],
             spatial_columns: Vec::new(),
+            raw_key_cells: Vec::new(),
             spatial_values: Vec::new(),
             rows: vec![
                 vec![
@@ -12775,6 +16267,72 @@ for line in sys.stdin:
                 row_index: 0,
                 column_index: 1,
                 original_bytes: SERVER_LARGE_VALUE_UNKNOWN_BYTES,
+                pending_decode: None,
+                value_ref: None
+            }]
+        );
+    }
+
+    #[test]
+    fn extracts_oracle_rowid_preview_markers_indexed_by_result_position() {
+        // 无主键 Oracle 基表的截断投影以 __DBX_ROWID 开头，marker 下标是结果集
+        // 位置（源列在结果中的下标），不是表列下标——位置校验失败会整组拒识。
+        let mut result = db::QueryResult {
+            columns: vec![
+                "__DBX_ROWID".to_string(),
+                "ID".to_string(),
+                "PAYLOAD".to_string(),
+                format!("{}T_2", crate::sql_dialect::DBX_LARGE_VALUE_BYTES_COLUMN_PREFIX),
+            ],
+            column_types: vec![
+                "varchar2".to_string(),
+                "number".to_string(),
+                "varchar2".to_string(),
+                "varchar2".to_string(),
+            ],
+            deferred_large_value_cells: Vec::new(),
+            column_sortables: vec![true, true, true, true],
+            spatial_columns: Vec::new(),
+            raw_key_cells: Vec::new(),
+            spatial_values: Vec::new(),
+            rows: vec![
+                vec![
+                    serde_json::json!("AAAR1yAAHAAAAFjAAA"),
+                    serde_json::json!(1),
+                    serde_json::json!("x".repeat(1000)),
+                    serde_json::json!("T:999:5231"),
+                ],
+                vec![
+                    serde_json::json!("AAAR1yAAHAAAAFjAAB"),
+                    serde_json::json!(2),
+                    serde_json::Value::Null,
+                    serde_json::Value::Null,
+                ],
+            ],
+            affected_rows: 0,
+            execution_time_ms: 0,
+            server_execute_time_us: None,
+            query_timings_ms: None,
+            truncated: false,
+            session_id: None,
+            has_more: false,
+            elasticsearch_raw_body: None,
+            messages: Vec::new(),
+        };
+
+        let cells = extract_server_large_value_markers(&mut result);
+
+        assert_eq!(result.columns, vec!["__DBX_ROWID", "ID", "PAYLOAD"]);
+        assert_eq!(result.rows.len(), 2);
+        assert_eq!(result.rows[0][2], serde_json::json!(format!("{}...", "x".repeat(999))));
+        assert_eq!(result.rows[1][2], serde_json::Value::Null);
+        assert_eq!(
+            cells,
+            vec![db::LargeValueCell {
+                row_index: 0,
+                column_index: 2,
+                original_bytes: 5231,
+                pending_decode: None,
                 value_ref: None
             }]
         );
@@ -12800,8 +16358,10 @@ for line in sys.stdin:
                 "text".to_string(),
                 "text".to_string(),
             ],
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![true; 5],
             spatial_columns: Vec::new(),
+            raw_key_cells: Vec::new(),
             spatial_values: Vec::new(),
             rows: vec![
                 vec![
@@ -12846,12 +16406,14 @@ for line in sys.stdin:
                     row_index: 0,
                     column_index: 1,
                     original_bytes: SERVER_LARGE_VALUE_UNKNOWN_BYTES,
+                    pending_decode: None,
                     value_ref: None
                 },
                 db::LargeValueCell {
                     row_index: 0,
                     column_index: 2,
                     original_bytes: SERVER_LARGE_VALUE_UNKNOWN_BYTES,
+                    pending_decode: None,
                     value_ref: None
                 },
             ]
@@ -12866,8 +16428,10 @@ for line in sys.stdin:
                 format!("{}B_0", crate::sql_dialect::DBX_LARGE_VALUE_BYTES_COLUMN_PREFIX),
             ],
             column_types: vec!["bytea".to_string(), "text".to_string()],
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![true, true],
             spatial_columns: Vec::new(),
+            raw_key_cells: Vec::new(),
             spatial_values: Vec::new(),
             rows: ["0x", "0X", "\\x"]
                 .into_iter()
@@ -12910,7 +16474,13 @@ for line in sys.stdin:
             cells,
             [3, 7, 11]
                 .into_iter()
-                .map(|row_index| db::LargeValueCell { row_index, column_index: 0, original_bytes: 5, value_ref: None })
+                .map(|row_index| db::LargeValueCell {
+                    row_index,
+                    column_index: 0,
+                    original_bytes: 5,
+                    pending_decode: None,
+                    value_ref: None
+                })
                 .collect::<Vec<_>>()
         );
     }
@@ -13012,7 +16582,13 @@ for line in sys.stdin:
                     .into_iter()
                     .enumerate()
                     .filter_map(|(row_index, size)| size.filter(|size| *size > preview_size).map(|original_bytes| {
-                        db::LargeValueCell { row_index, column_index: 1, original_bytes, value_ref: None }
+                        db::LargeValueCell {
+                            row_index,
+                            column_index: 1,
+                            original_bytes,
+                            pending_decode: None,
+                            value_ref: None,
+                        }
                     }))
                     .collect::<Vec<_>>()
             );
@@ -13028,8 +16604,10 @@ for line in sys.stdin:
                 format!("{}C_1", crate::sql_dialect::DBX_LARGE_VALUE_BYTES_COLUMN_PREFIX),
             ],
             column_types: vec!["number".to_string(), "varchar2".to_string(), "varchar2".to_string()],
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![true; 3],
             spatial_columns: Vec::new(),
+            raw_key_cells: Vec::new(),
             spatial_values: Vec::new(),
             rows: vec![
                 vec![serde_json::json!(1), serde_json::json!("<CLOB>"), serde_json::json!("D:1")],
@@ -13058,6 +16636,7 @@ for line in sys.stdin:
                 row_index: 0,
                 column_index: 1,
                 original_bytes: SERVER_LARGE_VALUE_UNKNOWN_BYTES,
+                pending_decode: None,
                 value_ref: None
             }]
         );
@@ -13069,8 +16648,10 @@ for line in sys.stdin:
         let mut result = db::QueryResult {
             columns: vec!["embedding".to_string(), marker],
             column_types: vec!["text".to_string(), "text".to_string()],
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![true, true],
             spatial_columns: Vec::new(),
+            raw_key_cells: Vec::new(),
             spatial_values: Vec::new(),
             rows: vec![
                 vec![serde_json::json!("[0.1,0.2,0.3]"), serde_json::json!("V:9")],
@@ -13106,8 +16687,10 @@ for line in sys.stdin:
                 format!("{}K_1", crate::sql_dialect::DBX_LARGE_VALUE_BYTES_COLUMN_PREFIX),
             ],
             column_types: vec!["text".to_string(), "text".to_string(), "text".to_string(), "text".to_string()],
+            deferred_large_value_cells: Vec::new(),
             column_sortables: vec![true; 4],
             spatial_columns: Vec::new(),
+            raw_key_cells: Vec::new(),
             spatial_values: Vec::new(),
             rows: Vec::new(),
             affected_rows: 0,
@@ -13241,12 +16824,15 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn mysql_auto_commit_rolls_back_a_leftover_transaction_without_reporting_it() {
-        // No opener in the batch and auto-commit still on: this is a leftover
-        // transaction (cancelled or aborted batch), not a user transaction.
+    fn mysql_auto_commit_preserves_a_server_reported_transaction_with_autocommit_on() {
+        // A procedure or executable comment can start a real transaction even
+        // when no top-level opener was classified. IN_TRANS is authoritative.
         let decision = decide_mysql_auto_commit_transaction(true, false, false, Some(mysql_status(true, true)));
-        assert!(!decision.preserve);
+        assert!(decision.preserve);
         assert_eq!(decision.rollback, MysqlAutoCommitRollback::None);
+        let default = decide_mysql_auto_commit_transaction(false, false, false, Some(mysql_status(true, true)));
+        assert!(!default.preserve);
+        assert_eq!(default.rollback, MysqlAutoCommitRollback::Explicit);
     }
 
     #[test]
@@ -13299,17 +16885,37 @@ for line in sys.stdin:
     #[test]
     fn database_backup_transactions_request_consistent_snapshots() {
         assert_eq!(postgres_transaction_begin_sql(true), "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
-        assert_eq!(mysql_transaction_isolation_sql(true), Some("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"));
         assert_eq!(
-            mysql_transaction_begin_sql_candidates(true),
+            mysql_transaction_isolation_sql(true, None),
+            Some("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        );
+        assert_eq!(
+            mysql_transaction_begin_sql_candidates(true, None),
             [
                 "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
                 "START TRANSACTION WITH CONSISTENT SNAPSHOT",
                 "START TRANSACTION",
             ]
         );
-        assert_eq!(mysql_transaction_isolation_sql(false), None);
-        assert_eq!(mysql_transaction_begin_sql_candidates(false), ["START TRANSACTION"]);
+        assert_eq!(mysql_transaction_isolation_sql(false, None), None);
+        assert_eq!(mysql_transaction_begin_sql_candidates(false, None), ["START TRANSACTION"]);
+    }
+
+    /// Doris 4.x rejects `WITH CONSISTENT SNAPSHOT, READ ONLY` and a standalone
+    /// `READ ONLY` clause with ER_UNKNOWN_ERROR 1105, and it no-ops
+    /// `SET TRANSACTION READ ONLY`, so a Doris backup must never send the
+    /// MySQL-only statements first (they used to abort every database export
+    /// with `START TRANSACTION failed: ... mismatched input ','`).
+    #[test]
+    fn doris_backup_transactions_use_doris_compatible_begin() {
+        let doris = Some(db::mysql::MySqlCatalogDialect::Doris);
+        assert_eq!(
+            mysql_transaction_begin_sql_candidates(true, doris),
+            ["START TRANSACTION WITH CONSISTENT SNAPSHOT", "START TRANSACTION"]
+        );
+        assert_eq!(mysql_transaction_isolation_sql(true, doris), None);
+        // Manual (non-snapshot) transactions are unaffected.
+        assert_eq!(mysql_transaction_begin_sql_candidates(false, doris), ["START TRANSACTION"]);
     }
 
     #[test]
@@ -13346,6 +16952,38 @@ for line in sys.stdin:
         assert!(!mysql_error_is_syntax_error(&generic_unknown_error));
     }
 
+    /// Real Doris 4.0.7 payload captured from `START TRANSACTION WITH
+    /// CONSISTENT SNAPSHOT, READ ONLY`: raw ANTLR diagnostics wrapped in the
+    /// `errCode = 2` ANALYSIS_ERROR envelope, with no "syntax error" wording,
+    /// which the older heuristic never matched.
+    #[test]
+    fn mysql_backup_transaction_falls_back_for_doris4_antlr_parser_errors() {
+        let server_error = |message: &str| {
+            mysql_async::Error::Server(mysql_async::ServerError {
+                code: 1105,
+                message: message.to_string(),
+                state: "HY000".to_string(),
+            })
+        };
+        let doris4_comma =
+            server_error("errCode = 2, detailMessage = \nmismatched input ',' expecting {<EOF>, ';'}(line 1, pos 42)");
+        let doris4_read = server_error(
+            "errCode = 2, detailMessage = \nmismatched input 'READ' expecting {<EOF>, ';'}(line 1, pos 18)",
+        );
+        let doris_extraneous = server_error(
+            "errCode = 2, detailMessage = \nextraneous input 'WORK' expecting {<EOF>, ';'}(line 1, pos 6)",
+        );
+        // Real server failures must stay fatal instead of being retried.
+        let unknown_database = server_error("errCode = 2, detailMessage = Unknown database 'missing_db'");
+        let missing_table = server_error("errCode = 2, detailMessage = Table does not exist");
+
+        assert!(mysql_error_is_syntax_error(&doris4_comma));
+        assert!(mysql_error_is_syntax_error(&doris4_read));
+        assert!(mysql_error_is_syntax_error(&doris_extraneous));
+        assert!(!mysql_error_is_syntax_error(&unknown_database));
+        assert!(!mysql_error_is_syntax_error(&missing_table));
+    }
+
     #[test]
     fn mysql_backup_transaction_falls_back_for_polardbx_parser_errors() {
         for message in [
@@ -13366,5 +17004,136 @@ for line in sys.stdin:
         });
 
         assert!(!mysql_error_is_syntax_error(&polardbx_non_parser_error));
+    }
+}
+
+#[cfg(test)]
+mod batch_observation_tests {
+    use super::*;
+
+    fn observing_bus() -> crate::observability::HostObservationBus {
+        let bus = crate::observability::HostObservationBus::new();
+        bus.interest().acquire("test", &[dbx_types::models::observability::OBSERVE_QUERIES_PERMISSION.to_string()]);
+        bus
+    }
+
+    fn progress(statement_index: usize, total: usize) -> ExecuteMultiProgress {
+        ExecuteMultiProgress {
+            statement_index,
+            completed: statement_index + 1,
+            total,
+            success: true,
+            execution_time_ms: 5,
+            affected_rows: 0,
+            error: None,
+        }
+    }
+
+    /// A batch that fails before the driver reports anything (read-only
+    /// rejection, pool start failure, cancel) must still close its execution,
+    /// otherwise observers keep a `query.started` open forever.
+    #[tokio::test]
+    async fn batch_terminal_is_published_when_no_statement_reported() {
+        let bus = observing_bus();
+        let mut receiver = bus.subscribe();
+        let observation = BatchObservation::start(
+            &bus,
+            "conn-1",
+            "db",
+            "insert into t values (1); delete from t",
+            Some("public"),
+            2,
+            Some("exec-1".into()),
+        );
+        observation.finish("error", 0, Some("read-only connection".into()));
+
+        let started = receiver.recv().await.expect("query.started");
+        assert_eq!(started.kind, KIND_QUERY_STARTED);
+        assert_eq!(started.payload["batch"], true);
+        assert_eq!(started.payload["scope"], "batch");
+        assert_eq!(started.payload["statementCount"], 2);
+        assert_eq!(started.payload["sql"], "insert into t values (1); delete from t");
+
+        let terminal = receiver.recv().await.expect("batch terminal");
+        assert_eq!(terminal.kind, KIND_QUERY_FINISHED);
+        assert_eq!(terminal.payload["batchComplete"], true);
+        assert_eq!(terminal.payload["scope"], "batch");
+        assert_eq!(terminal.payload["status"], "error");
+        assert_eq!(terminal.payload["completedStatements"], 0);
+        assert_eq!(terminal.payload["error"], "read-only connection");
+    }
+
+    #[tokio::test]
+    async fn batch_terminal_counts_reported_statements() {
+        let bus = observing_bus();
+        let mut receiver = bus.subscribe();
+        let observation = BatchObservation::start(&bus, "conn-1", "db", "select 1; select 2", None, 2, None);
+        let callback = observation.progress_callback(vec!["select 1".into(), "select 2".into()], None);
+        callback(progress(0, 2));
+        callback(progress(1, 2));
+        observation.finish("ok", 0, None);
+
+        let _started = receiver.recv().await.expect("query.started");
+        for index in 0..2 {
+            let statement = receiver.recv().await.expect("statement finished");
+            assert_eq!(statement.kind, KIND_QUERY_FINISHED);
+            assert_eq!(statement.payload["batch"], true);
+            assert_eq!(statement.payload["scope"], "statement");
+            assert_eq!(statement.payload["statementIndex"], index);
+            assert_eq!(statement.payload["status"], "ok");
+        }
+        let terminal = receiver.recv().await.expect("batch terminal");
+        assert_eq!(terminal.payload["batchComplete"], true);
+        assert_eq!(terminal.payload["status"], "ok");
+        assert_eq!(terminal.payload["completedStatements"], 2);
+        assert_eq!(terminal.payload["failedStatements"], 0);
+        assert!(terminal.payload.get("error").is_none());
+    }
+
+    /// MySQL connection acquisition returns `Ok` with one `execution_error`
+    /// result and never reaches the progress callback, so the outer `Result`
+    /// alone would report a failed batch as successful.
+    #[test]
+    fn batch_status_treats_execution_error_results_as_failure() {
+        let outcome = Ok(vec![ExecuteMultiResult::execution_error(error_query_result("connect failed".into()))]);
+        let (status, failed, error) = batch_terminal_status(&outcome, false);
+        assert_eq!(status, "error");
+        assert_eq!(failed, 1);
+        assert!(error.is_some());
+    }
+
+    /// A cancel delivered as an error (for example during the MySQL catalog
+    /// switch) must report `cancelled`; a plain error stays an error.
+    #[test]
+    fn batch_status_reports_cancelled_for_error_outcomes() {
+        let canceled: Result<Vec<ExecuteMultiResult>, QueryExecutionError> = Err(canceled_query_execution_error());
+        assert_eq!(batch_terminal_status(&canceled, false).0, "cancelled");
+
+        let failed: Result<Vec<ExecuteMultiResult>, QueryExecutionError> = Err("boom".to_string().into());
+        assert_eq!(batch_terminal_status(&failed, false).0, "error");
+
+        // A string-converted cancel is only visible through the token.
+        assert_eq!(batch_terminal_status(&failed, true).0, "cancelled");
+    }
+
+    #[test]
+    fn batch_status_reports_partial_failures_and_cancellation() {
+        let outcome = Ok(vec![
+            ExecuteMultiResult::success_with_index(error_query_result("ok".into()), 0),
+            ExecuteMultiResult::execution_error_with_index(error_query_result("syntax error".into()), 1),
+        ]);
+        let (status, failed, error) = batch_terminal_status(&outcome, false);
+        assert_eq!(status, "error");
+        assert_eq!(failed, 1);
+        assert!(error.is_some());
+
+        // Cancellation wins over statement errors, but the failed count is kept
+        // so consumers can still see that a statement had failed.
+        let (status, failed, _) = batch_terminal_status(&outcome, true);
+        assert_eq!(status, "cancelled");
+        assert_eq!(failed, 1);
+
+        let all_ok = Ok(vec![ExecuteMultiResult::success_with_index(error_query_result("ok".into()), 0)]);
+        assert_eq!(batch_terminal_status(&all_ok, false).0, "ok");
     }
 }

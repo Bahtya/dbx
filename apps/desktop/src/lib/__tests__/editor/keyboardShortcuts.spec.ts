@@ -8,6 +8,8 @@ import {
   isCaretBrowsingShortcut,
   shouldBlockCaretBrowsing,
   isConvertNamingStyleShortcut,
+  isCommitTransactionShortcut,
+  copyResultColumnIndexFromShortcut,
   isEditCellShortcut,
   isEditSidebarTableStructureShortcut,
   isEditTableStructureShortcut,
@@ -21,11 +23,16 @@ import {
   isGoToNextPageShortcut,
   isGoToPreviousPageShortcut,
   isToggleZenModeShortcut,
+  isOpenConnectionPickerShortcut,
+  isOpenDatabasePickerShortcut,
+  isOpenSchemaPickerShortcut,
   isSidebarFocusedTarget,
   isToggleAiPanelShortcut,
   matchesModifierOnlyShortcut,
   matchesShortcut,
+  saveShortcutSurface,
   tabSwitcherDirectionFromShortcut,
+  tabSwitcherReverseShortcut,
 } from "@/lib/editor/keyboardShortcuts";
 import { formatShortcutDisplay, isMacShortcutPlatform } from "@/lib/editor/shortcutDisplay";
 import { shortcutToCodeMirrorKey } from "@/lib/editor/shortcutRegistry";
@@ -113,6 +120,25 @@ describe("keyboard shortcut matching", () => {
   it("leaves unshifted and letter keys untouched", () => {
     expect(eventToShortcut({ key: "/", code: "Slash", ctrlKey: true }, "Win32")).toBe("Mod+/");
     expect(eventToShortcut({ key: "A", code: "KeyA", ctrlKey: true, shiftKey: true }, "Win32")).toBe("Shift+Mod+A");
+  });
+
+  it("records Mod+/ from Windows Chinese IME punctuation, Process keys, and numpad divide", () => {
+    // Chinese IME converts "/" to "、" (Ideographic comma)
+    expect(eventToShortcut({ key: "、", code: "Slash", ctrlKey: true }, "Win32")).toBe("Mod+/");
+    // Windows IME keydown with "Process" key
+    expect(eventToShortcut({ key: "Process", code: "Slash", ctrlKey: true }, "Win32")).toBe("Mod+/");
+    expect(eventToShortcut({ key: "Process", code: "Slash", ctrlKey: true, isComposing: true }, "Win32")).toBe("Mod+/");
+    // Numpad divide key (which may report "Divide" or "/")
+    expect(eventToShortcut({ key: "Divide", code: "NumpadDivide", ctrlKey: true }, "Win32")).toBe("Mod+/");
+    expect(eventToShortcut({ key: "/", code: "NumpadDivide", ctrlKey: true }, "Win32")).toBe("Mod+/");
+  });
+
+  it("matches Mod+/ against Chinese IME punctuation, Process keys, and numpad divide", () => {
+    expect(matchesShortcut({ key: "、", code: "Slash", ctrlKey: true }, "Mod+/", "Win32")).toBe(true);
+    expect(matchesShortcut({ key: "Process", code: "Slash", ctrlKey: true }, "Mod+/", "Win32")).toBe(true);
+    expect(matchesShortcut({ key: "Process", code: "Slash", ctrlKey: true, isComposing: true }, "Mod+/", "Win32")).toBe(true);
+    expect(matchesShortcut({ key: "Divide", code: "NumpadDivide", ctrlKey: true }, "Mod+/", "Win32")).toBe(true);
+    expect(matchesShortcut({ key: "/", code: "NumpadDivide", ctrlKey: true }, "Mod+/", "Win32")).toBe(true);
   });
 
   it.each([
@@ -226,6 +252,20 @@ describe("keyboard shortcut matching", () => {
     expect(isToggleZenModeShortcut(platformModEvent, { toggleZenMode: "" })).toBe(false);
   });
 
+  it("matches the toolbar picker shortcuts by default and with custom bindings", () => {
+    const modEvent = (key: string) => (isMacShortcutPlatform() ? { key, metaKey: true, altKey: true } : { key, ctrlKey: true, altKey: true });
+
+    expect(isOpenConnectionPickerShortcut(modEvent("c"))).toBe(true);
+    expect(isOpenDatabasePickerShortcut(modEvent("d"))).toBe(true);
+    expect(isOpenSchemaPickerShortcut(modEvent("s"))).toBe(true);
+    expect(isOpenConnectionPickerShortcut(modEvent("d"))).toBe(false);
+    expect(isOpenConnectionPickerShortcut({ ...modEvent("c"), altKey: false })).toBe(false);
+    expect(isOpenDatabasePickerShortcut({ key: "b", ctrlKey: true, altKey: true }, { openDatabasePicker: "Mod+Alt+B" })).toBe(true);
+    expect(isOpenDatabasePickerShortcut(modEvent("d"), { openDatabasePicker: "Mod+Alt+B" })).toBe(false);
+    expect(isOpenSchemaPickerShortcut(modEvent("s"), { openSchemaPicker: "" })).toBe(false);
+    expect(isOpenSchemaPickerShortcut({ ...modEvent("s"), isComposing: true })).toBe(false);
+  });
+
   it("matches the platform-specific AI panel shortcut", () => {
     expect(isToggleAiPanelShortcut({ key: "i", ctrlKey: true, metaKey: true }, undefined, "MacIntel")).toBe(true);
     expect(isToggleAiPanelShortcut({ key: "i", ctrlKey: true, altKey: true }, undefined, "Win32")).toBe(true);
@@ -307,6 +347,46 @@ describe("keyboard shortcut matching", () => {
     expect(matcher({ key, altKey: true, isComposing: true }, shortcuts)).toBe(false);
     expect(matcher({ key, altKey: true })).toBe(false);
   });
+
+  it("matches only the configured commit-transaction shortcut", () => {
+    const shortcuts = { commitTransaction: "Shift+Mod+C" } as const;
+
+    expect(isCommitTransactionShortcut({ key: "C", ctrlKey: true, shiftKey: true }, shortcuts)).toBe(true);
+    expect(isCommitTransactionShortcut({ key: "C", ctrlKey: true, shiftKey: true })).toBe(false);
+    expect(isCommitTransactionShortcut({ key: "C", ctrlKey: true }, shortcuts)).toBe(false);
+    expect(isCommitTransactionShortcut({ key: "C", shiftKey: true }, shortcuts)).toBe(false);
+    expect(isCommitTransactionShortcut({ key: "C", ctrlKey: true, shiftKey: true }, { commitTransaction: "" })).toBe(false);
+    expect(isCommitTransactionShortcut({ key: "C", ctrlKey: true, shiftKey: true, isComposing: true }, shortcuts)).toBe(false);
+  });
+});
+
+describe("copyResultColumnIndexFromShortcut", () => {
+  it("leaves every result-column action unassigned until configured", () => {
+    for (const digit of [1, 2, 3, 4, 5]) {
+      expect(copyResultColumnIndexFromShortcut({ key: String(digit), altKey: true })).toBeNull();
+    }
+  });
+
+  it("ignores digits beyond five, plain digits, and extra modifiers", () => {
+    expect(copyResultColumnIndexFromShortcut({ key: "6", altKey: true })).toBeNull();
+    expect(copyResultColumnIndexFromShortcut({ key: "0", altKey: true })).toBeNull();
+    expect(copyResultColumnIndexFromShortcut({ key: "1" })).toBeNull();
+    // AltGr presses report Ctrl+Alt together and must not trigger the copy.
+    expect(copyResultColumnIndexFromShortcut({ key: "1", altKey: true, ctrlKey: true })).toBeNull();
+    expect(copyResultColumnIndexFromShortcut({ key: "1", altKey: true, shiftKey: true })).toBeNull();
+  });
+
+  it("follows customized bindings in either direction", () => {
+    const shortcuts = { copyResultColumn1: "Alt+9" } as const;
+
+    expect(copyResultColumnIndexFromShortcut({ key: "9", altKey: true }, shortcuts)).toBe(1);
+    expect(copyResultColumnIndexFromShortcut({ key: "1", altKey: true }, shortcuts)).toBeNull();
+  });
+
+  it("ignores cleared bindings and IME composition", () => {
+    expect(copyResultColumnIndexFromShortcut({ key: "2", altKey: true }, { copyResultColumn2: "" })).toBeNull();
+    expect(copyResultColumnIndexFromShortcut({ key: "2", altKey: true, isComposing: true })).toBeNull();
+  });
 });
 
 describe("tabSwitcherDirectionFromShortcut", () => {
@@ -327,6 +407,72 @@ describe("tabSwitcherDirectionFromShortcut", () => {
   it("honors a remapped shortcut and does not reverse when it already uses Shift", () => {
     expect(tabSwitcherDirectionFromShortcut({ key: "Tab", ctrlKey: true, shiftKey: true }, { tabSwitcher: "Shift+Ctrl+Tab" })).toBe(1);
     expect(tabSwitcherDirectionFromShortcut({ key: "Tab", ctrlKey: true }, { tabSwitcher: "Shift+Ctrl+Tab" })).toBeNull();
+  });
+
+  it("matches native prototype-getter KeyboardEvents for Ctrl+Shift+Tab across platforms", () => {
+    // Real browser/WebView KeyboardEvents expose key/code/ctrlKey/shiftKey on
+    // KeyboardEvent.prototype rather than as own enumerable properties, so
+    // `{ ...event, shiftKey: false }` would drop every key field.
+    const protoEvent = (props: { key: string; code?: string; ctrlKey?: boolean; shiftKey?: boolean; metaKey?: boolean; altKey?: boolean; isComposing?: boolean }) => {
+      const proto = {
+        get key() {
+          return props.key;
+        },
+        get code() {
+          return props.code ?? "";
+        },
+        get ctrlKey() {
+          return !!props.ctrlKey;
+        },
+        get shiftKey() {
+          return !!props.shiftKey;
+        },
+        get metaKey() {
+          return !!props.metaKey;
+        },
+        get altKey() {
+          return !!props.altKey;
+        },
+        get isComposing() {
+          return !!props.isComposing;
+        },
+      };
+      return Object.assign(Object.create(proto), { isTrusted: true });
+    };
+
+    const ctrlShiftTab = protoEvent({ key: "Tab", code: "Tab", ctrlKey: true, shiftKey: true });
+    expect(Object.keys(ctrlShiftTab)).toEqual(["isTrusted"]);
+    for (const platform of ["Win32", "Linux x86_64", "MacIntel"]) {
+      expect(tabSwitcherDirectionFromShortcut(protoEvent({ key: "Tab", code: "Tab", ctrlKey: true }), { tabSwitcher: "Ctrl+Tab" }, platform)).toBe(1);
+      expect(tabSwitcherDirectionFromShortcut(ctrlShiftTab, { tabSwitcher: "Ctrl+Tab" }, platform)).toBe(-1);
+    }
+  });
+
+  it("handles Linux ISO_Left_Tab and non-composing IME Tab events while ignoring active composition", () => {
+    expect(tabSwitcherDirectionFromShortcut({ key: "ISO_Left_Tab", code: "Tab", ctrlKey: true, shiftKey: true }, { tabSwitcher: "Ctrl+Tab" }, "Linux x86_64")).toBe(-1);
+    expect(tabSwitcherDirectionFromShortcut({ key: "Process", code: "Tab", ctrlKey: true, shiftKey: true, isComposing: false }, { tabSwitcher: "Ctrl+Tab" }, "Win32")).toBe(-1);
+    expect(tabSwitcherDirectionFromShortcut({ key: "Unidentified", code: "Tab", ctrlKey: true, isComposing: false }, { tabSwitcher: "Ctrl+Tab" }, "Win32")).toBe(1);
+    expect(tabSwitcherDirectionFromShortcut({ key: "Tab", code: "Tab", ctrlKey: true, shiftKey: true, isComposing: true }, { tabSwitcher: "Ctrl+Tab" }, "Win32")).toBeNull();
+    expect(tabSwitcherDirectionFromShortcut({ key: "Tab", code: "Tab", ctrlKey: true, shiftKey: true }, { tabSwitcher: "" }, "Win32")).toBeNull();
+    expect(eventToShortcut({ key: "ISO_Left_Tab", code: "Tab", ctrlKey: true, shiftKey: true }, "Linux x86_64")).toBe("Shift+Mod+Tab");
+    expect(eventToShortcut({ key: "Process", code: "Tab", ctrlKey: true, shiftKey: true }, "MacIntel")).toBe("Shift+Ctrl+Tab");
+  });
+});
+
+describe("tabSwitcherReverseShortcut", () => {
+  it("adds Shift before the key for single-stroke shortcuts without Shift", () => {
+    expect(tabSwitcherReverseShortcut("Ctrl+Tab")).toBe("Ctrl+Shift+Tab");
+    expect(tabSwitcherReverseShortcut("Mod+Tab")).toBe("Mod+Shift+Tab");
+    expect(tabSwitcherReverseShortcut("Alt+Q")).toBe("Alt+Shift+Q");
+    expect(tabSwitcherReverseShortcut("F6")).toBe("Shift+F6");
+  });
+
+  it("returns empty when Shift is already present, shortcut is unbound, or multi-stroke", () => {
+    expect(tabSwitcherReverseShortcut("Shift+Ctrl+Tab")).toBe("");
+    expect(tabSwitcherReverseShortcut("Ctrl+Shift+Tab")).toBe("");
+    expect(tabSwitcherReverseShortcut("")).toBe("");
+    expect(tabSwitcherReverseShortcut("   ")).toBe("");
+    expect(tabSwitcherReverseShortcut("Ctrl+K Ctrl+T")).toBe("");
   });
 });
 
@@ -380,5 +526,37 @@ describe("shouldBlockCaretBrowsing", () => {
   it("does not block when F7 is bound to a custom shortcut action", () => {
     expect(shouldBlockCaretBrowsing({ key: "F7" }, { caretBrowsingEnabled: false, shortcuts: { executeSql: "F7" } })).toBe(false);
     expect(shouldBlockCaretBrowsing({ key: "F7" }, { caretBrowsingEnabled: false, shortcuts: { executeSql: "Ctrl+Enter" } })).toBe(true);
+  });
+});
+
+describe("saveShortcutSurface", () => {
+  it("applies the settings draft while the settings page owns the window", () => {
+    expect(saveShortcutSurface({ settingsPageOpen: true, activeTabMode: "query" })).toBe("settings");
+  });
+
+  it("keeps sending Ctrl+S to the save-SQL dialog for an active query tab", () => {
+    expect(saveShortcutSurface({ activeTabMode: "query" })).toBe("query");
+  });
+
+  it("stays out of the query branch while the save-SQL dialog is already open", () => {
+    expect(saveShortcutSurface({ activeTabMode: "query", saveSqlDialogOpen: true })).toBe("none");
+  });
+
+  it("does nothing for a non-query tab", () => {
+    expect(saveShortcutSurface({ activeTabMode: "table" })).toBe("none");
+    expect(saveShortcutSurface({ activeTabMode: null })).toBe("none");
+    expect(saveShortcutSurface({})).toBe("none");
+  });
+
+  // The plugin center and driver store also replace the content area while the
+  // previously active query tab stays active, so the active tab alone used to
+  // send Ctrl+S down the save-SQL branch (#13020).
+  it("does nothing while the plugin center or driver store is open", () => {
+    expect(saveShortcutSurface({ pluginCenterOpen: true, activeTabMode: "query" })).toBe("none");
+    expect(saveShortcutSurface({ driverStoreOpen: true, activeTabMode: "query" })).toBe("none");
+  });
+
+  it("prefers the settings page over the other browsing surfaces", () => {
+    expect(saveShortcutSurface({ settingsPageOpen: true, pluginCenterOpen: true, driverStoreOpen: true, activeTabMode: "query" })).toBe("settings");
   });
 });

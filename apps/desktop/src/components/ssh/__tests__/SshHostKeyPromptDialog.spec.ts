@@ -1,7 +1,5 @@
 // @vitest-environment happy-dom
 
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { createApp, defineComponent, h, nextTick, type App } from "vue";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
@@ -61,33 +59,39 @@ vi.mock("@/components/ui/button", async () => {
 });
 
 import SshHostKeyPromptDialog from "@/components/ssh/SshHostKeyPromptDialog.vue";
+import { subscribeConnectionIdleClosed, subscribeConnectionLiveness } from "@/lib/backend/http";
 
-const dialogSource = readFileSync(resolve(process.cwd(), "apps/desktop/src/components/ssh/SshHostKeyPromptDialog.vue"), "utf8");
-
-class MockEventSource {
+class MockEventSource extends EventTarget {
   static instances: MockEventSource[] = [];
+  static readonly OPEN = 1;
 
   readonly url: string;
-  onmessage: ((event: MessageEvent<string>) => void) | null = null;
-  onopen: (() => void) | null = null;
-  onerror: (() => void) | null = null;
+
   closed = false;
+  readyState = 0;
 
   constructor(url: string | URL) {
+    super();
     this.url = String(url);
     MockEventSource.instances.push(this);
   }
 
   emit(data: unknown) {
-    this.onmessage?.(new MessageEvent("message", { data: JSON.stringify(data) }));
+    this.emitNamed("ssh-prompt", data);
+  }
+
+  emitNamed(name: string, data: unknown) {
+    this.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }));
   }
 
   open() {
-    this.onopen?.();
+    this.readyState = MockEventSource.OPEN;
+    this.dispatchEvent(new Event("open"));
   }
 
   error() {
-    this.onerror?.();
+    this.readyState = 0;
+    this.dispatchEvent(new Event("error"));
   }
 
   close() {
@@ -128,11 +132,39 @@ async function mountDialog() {
 }
 
 describe("SshHostKeyPromptDialog web bridge", () => {
-  it("requires an explicit answer for blocking SSH prompts", () => {
-    expect(dialogSource).toContain(':show-close-button="false"');
-    expect(dialogSource).toContain("@interact-outside.prevent");
-    expect(dialogSource).toContain("@escape-key-down.prevent");
-    expect(dialogSource).not.toContain(':dismissible="false"');
+  it("shares one web stream for connection notifications and SSH prompts", async () => {
+    const onLiveness = vi.fn();
+    const onIdleClosed = vi.fn();
+    const stopLiveness = await subscribeConnectionLiveness(onLiveness);
+    const stopIdleClosed = await subscribeConnectionIdleClosed(onIdleClosed);
+    try {
+      await mountDialog();
+      expect(MockEventSource.instances).toHaveLength(1);
+      const source = MockEventSource.instances[0]!;
+      expect(source.url).toBe("/api/events");
+
+      source.emitNamed("connection-liveness", { kind: "resync" });
+      source.emitNamed("connection-idle-closed", { connectionId: "demo" });
+      source.emitNamed("ssh-prompt", { type: "prompt", request: { id: "shared-stream", kind: "HostKeyVerify", host: "shared.example.test", port: 22 } });
+      await nextTick();
+
+      expect(onLiveness.mock.calls).toEqual([[{ kind: "resync" }]]);
+      expect(onIdleClosed.mock.calls).toEqual([[{ connectionId: "demo" }]]);
+      expect(document.body.textContent).toContain("shared.example.test");
+
+      stopLiveness();
+      source.emitNamed("connection-liveness", { kind: "resync" });
+      expect(onLiveness).toHaveBeenCalledTimes(1);
+      expect(source.closed).toBe(false);
+
+      mountedApps.pop()!.unmount();
+      expect(source.closed).toBe(false);
+      stopIdleClosed();
+      expect(source.closed).toBe(true);
+    } finally {
+      stopLiveness();
+      stopIdleClosed();
+    }
   });
 
   it("keeps the prompt above a later body-mounted connection dialog and answerable", async () => {
@@ -184,7 +216,6 @@ describe("SshHostKeyPromptDialog web bridge", () => {
     await mountDialog();
 
     const eventSource = MockEventSource.instances[0];
-    expect(eventSource?.url).toBe("/api/ssh/prompts");
 
     eventSource?.emit({
       type: "prompt",
@@ -376,8 +407,6 @@ describe("SshHostKeyPromptDialog web bridge", () => {
     expect(document.body.textContent).toContain("203.0.113.10:22");
     expect(document.body.textContent).toContain("08ca4746e8fbf97038a93105d3ef023112e3f66bc097869401628c00acea7709");
     expect(document.body.textContent).toContain("/home/testuser/.cache/dbx/sqlite-worker/");
-    expect(dialogSource).toContain("break-all");
-    expect(dialogSource).toContain("shrink-0");
 
     const buttons = [...document.body.querySelectorAll("button")].map((button) => button.textContent?.trim());
     expect(buttons).toContain("Cancel");
